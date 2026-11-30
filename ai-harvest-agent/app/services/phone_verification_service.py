@@ -1580,13 +1580,11 @@ def _filled(col):
     return and_(col.is_not(None), col != "")
 
 
-async def phone_inventory(db: AsyncSession) -> list[dict[str, Any]]:
-    """Every phone number the tenant holds, newest first: each scraped job's poster
-    number ("job") and company HR contact number ("company"), and each recruiter's
-    number ("recruiter"). Not deduplicated here: every filled phone field is an
-    entry, so a number on both a job and its recruiter is two entries. Only
-    values with no digits ("n/a") are skipped. Its size is the "Total contacts"
-    figure on Phone logs and the Harvested Jobs footer (count_phone_entries)."""
+async def _phone_entries(db: AsyncSession) -> list[dict[str, Any]]:
+    """Every filled phone field the tenant holds, newest first, NOT deduplicated: each
+    scraped job's poster number ("job") and company HR contact number ("company"), and
+    each recruiter's number ("recruiter"). Values with no digits ("n/a") are skipped.
+    phone_inventory folds these into one entry per distinct number."""
     J, R = ScrapedJobORM, RecruiterORM
     jobs = (await db.execute(apply_tenant(
         select(J.id, J.job_title, J.company, J.contact_number, J.company_contact_phone,
@@ -1621,18 +1619,39 @@ async def phone_inventory(db: AsyncSession) -> list[dict[str, Any]]:
     return entries
 
 
-async def count_phone_entries(db: AsyncSession) -> int:
-    """The "Total contacts" figure shared by Phone logs and the Harvested Jobs footer:
-    every phone entry the tenant holds (phone_inventory's size)."""
+async def phone_inventory(db: AsyncSession) -> list[dict[str, Any]]:
+    """Every DISTINCT phone number the tenant holds — one entry per phone_key (trailing
+    10 digits, app.core.contact_keys), so a number on three jobs and on their recruiter
+    is ONE contact. The entry shown for a number is its newest job/company entry (one
+    with a job, so the row can log a call), else its newest recruiter entry; it carries
+    ``occurrences`` (how many phone fields hold the number) and ``_entries`` (all of
+    them, for searching; internal — list_phones drops it). Newest first. Its size is
+    the "Total contacts" figure on Phone logs (count_unique_phones), counted the same
+    way as the jobs pages' "Contacts" card (GET /jobs/facets unique_phones)."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for e in await _phone_entries(db):
+        groups.setdefault(_phone_dedup_key(e["phone"]), []).append(e)
+    out = []
+    for entries in groups.values():
+        rep = next((e for e in entries if e["job_id"]), entries[0])
+        out.append({**rep, "occurrences": len(entries), "_entries": entries})
+    out.sort(key=lambda e: e["added_at"] or _EPOCH, reverse=True)
+    return out
+
+
+async def count_unique_phones(db: AsyncSession) -> int:
+    """The Phone logs "Total contacts" figure: distinct phone numbers the tenant holds
+    (phone_inventory's size)."""
     return len(await phone_inventory(db))
 
 
 async def list_phones(
     db: AsyncSession, *, source: str = "", q: str = "", page: int = 1, page_size: int = 50,
 ) -> dict[str, Any]:
-    """The Phone logs "Total contacts" drill-down: phone_inventory filtered by `source`
-    and free-text `q` (number, name, company, job title), paginated. `by_source`
-    counts ignore both filters."""
+    """The Phone logs "Total contacts" drill-down: phone_inventory (one row per distinct
+    number) filtered by `source` (the shown entry's source, so the per-source counts
+    add up to the total) and free-text `q` (number, name, company, job title — of ANY
+    entry holding the number), paginated. `by_source` counts ignore both filters."""
     entries = await phone_inventory(db)
     by_source = dict.fromkeys(PHONE_SOURCES, 0)
     for e in entries:
@@ -1642,12 +1661,14 @@ async def list_phones(
     term = (q or "").strip().lower()
     if term:
         digits = re.sub(r"\D", "", term)
-        entries = [e for e in entries if any(term in (e[k] or "").lower() for k in
-                                             ("phone", "name", "company", "job_title"))
-                   or (digits and digits in re.sub(r"\D", "", e["phone"]))]
+        entries = [e for e in entries if any(
+            any(term in (x[k] or "").lower() for k in ("phone", "name", "company", "job_title"))
+            or (digits and digits in re.sub(r"\D", "", x["phone"]))
+            for x in e["_entries"])]
     page, page_size = max(1, int(page)), max(1, int(page_size))
     start = (page - 1) * page_size
-    items = [{**e, "added_at": _iso(e["added_at"])} for e in entries[start:start + page_size]]
+    items = [{**{k: v for k, v in e.items() if k != "_entries"}, "added_at": _iso(e["added_at"])}
+             for e in entries[start:start + page_size]]
     return {"items": items, "total": len(entries), "page": page, "page_size": page_size,
             "by_source": by_source}
 
@@ -2031,8 +2052,8 @@ async def list_logs(
     within `since` and, with `owner_id`, to that user), `called_assigned_jobs` (the
     subset of those with at least one non-cleared call, any time — same assignee and
     `since` conditions, so it never exceeds `assigned_jobs`; neither follows `q`,
-    `assignment` or `reminder`) and `total_phones` (every phone entry held —
-    count_phone_entries, workspace-wide) fill the tiles.
+    `assignment` or `reminder`) and `total_phones` (distinct phone numbers held —
+    count_unique_phones, workspace-wide) fill the tiles.
 
     `owner_id` keeps only the calls owned by that user (assigned_to_user_id) — the
     admin's assignee filter, or the forced scope of a business lead. `own_email`
@@ -2067,7 +2088,7 @@ async def list_logs(
     assigned_jobs = await count_assigned_jobs(db, assignee_email, assigned_since)
     called_assigned_jobs = await count_assigned_jobs(
         db, assignee_email, assigned_since, called=True)
-    total_phones = None if own_email is not None else await count_phone_entries(db)
+    total_phones = None if own_email is not None else await count_unique_phones(db)
     answered, unanswered = int(by_status.get("answered", 0)), int(by_status.get("unanswered", 0))
 
     row_conds = [PhoneCallLogORM.call_status == status] if status in CALL_STATUSES else []

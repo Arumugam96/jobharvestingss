@@ -31,7 +31,7 @@ from app.core.company_size import (
     normalize_company_size,
     parse_company_size_band,
 )
-from app.core.contact_keys import phone_key, unique_contact_counts
+from app.core.contact_keys import unique_contact_counts
 from app.core.contact_normalize import normalize_email, normalize_phone
 from app.core.dependencies import get_session_factory
 from app.core.job_type_class import (
@@ -60,6 +60,7 @@ from app.services.phone_verification_service import (
     job_email_key_expr,
     job_linkedin_key_expr,
     job_phone_key_expr,
+    phone_key_sql,
 )
 from app.services.recruiter_service import upsert_recruiter
 
@@ -246,15 +247,15 @@ def _job_filter_conditions(
     Tenant scoping is NOT included — callers apply_tenant() themselves.
     ``called`` = "yes" keeps jobs with a logged call of their own (job_called_expr);
     "contact" those without one whose contact was called on another job
-    (job_contact_called_expr); "no" those with neither."""
+    (job_contact_called_expr); "no" those with a phone number and neither
+    (job_not_called_conds)."""
     conds: list[Any] = []
     if called == "yes":
         conds.append(job_called_expr())
     elif called == "contact":
         conds.append(job_contact_called_expr())  # needs RecruiterORM joined
     elif called == "no":
-        conds.append(not_(job_called_expr()))
-        conds.append(not_(contact_call_exists()))  # needs RecruiterORM joined
+        conds.extend(job_not_called_conds())  # needs RecruiterORM joined
     if assigned_to_email:
         conds.append(ScrapedJobORM.assigned_to_email == assigned_to_email)
     token_exprs = _contact_token_exprs()
@@ -360,6 +361,24 @@ def job_contact_called_expr():
     My Workspace "Contact already called" card (phone_verification_service's
     contact-level inheritance). The statement must outerjoin RecruiterORM."""
     return and_(not_(job_called_expr()), contact_call_exists())
+
+
+def job_has_phone_number_expr():
+    """SQL condition: the job shows at least one REAL phone number — its own, its linked
+    recruiter's or the company HR contact's — i.e. one with digits (phone_key_sql, so a
+    placeholder such as "n/a" is not a number). The statement must outerjoin RecruiterORM."""
+    return or_(*(phone_key_sql(func.coalesce(col, "")) != ""
+                 for col in (ScrapedJobORM.contact_number, RecruiterORM.contact_number,
+                             ScrapedJobORM.company_contact_phone)))
+
+
+def job_not_called_conds() -> list[Any]:
+    """SQL conditions for the My Workspace "Not called yet" card / GET /jobs
+    ``called="no"``: the job HAS a phone number to call (job_has_phone_number_expr), has
+    no logged call of its own, and its contact was not called on another job. A job
+    with no phone number is never "not called yet": there is nothing to call. The
+    statement must outerjoin RecruiterORM."""
+    return [job_has_phone_number_expr(), not_(job_called_expr()), not_(contact_call_exists())]
 
 
 def contact_group_subquery(conditions: list[Any]):
@@ -1281,8 +1300,9 @@ class HarvestRunService:
         the whole dataset, as before. The dropdown distincts stay global.
 
         Stats: ``with_*`` = jobs that have the channel (matches the contact
-        filter); ``unique_*`` = distinct contacts (app.core.contact_keys);
-        ``phone_contacts`` = phone entries counted the Phone logs way, over these jobs.
+        filter); ``unique_*`` = distinct contacts (app.core.contact_keys) — the
+        Emails / Contacts (unique_phones) / LinkedIn cards. ``notcalled`` = contacts
+        with a phone nobody has called (one per contact), ``notcalled_jobs`` their jobs.
 
         GET /jobs is paginated server-side, so the UI can no longer derive its
         Company/Job/POC dropdown options or its header/footer stat counts from
@@ -1348,6 +1368,7 @@ class HarvestRunService:
                 # My Workspace call cards (same predicates as the `called` filter).
                 _count_if(job_called_expr()).label("called"),
                 _count_if(job_contact_called_expr()).label("contactcalled"),
+                _count_if(and_(*job_not_called_conds())).label("notcalled_jobs"),
             )
             .select_from(ScrapedJobORM)
             .outerjoin(RecruiterORM, ScrapedJobORM.recruiter_id == RecruiterORM.id)
@@ -1362,17 +1383,16 @@ class HarvestRunService:
                 "with_email", "with_poster_email", "with_company_email",
                 "with_phone", "with_linkedin",
                 "verified", "direct", "gcc", "staffing", "ambiguous", "called",
-                "contactcalled",
+                "contactcalled", "notcalled_jobs",
             )
         }
-        # Not called = neither an own call nor an inherited (contact) one. The card
-        # lists one row per contact (GET /jobs group=contact), so it counts contacts
-        # (each contact's newest job, same grouping); notcalled_jobs keeps the job count.
-        stats["notcalled_jobs"] = stats["total"] - stats["called"] - stats["contactcalled"]
+        # Not called = has a phone, and neither an own call nor an inherited (contact)
+        # one (job_not_called_conds) — so phone-less jobs are in none of the three call
+        # cards. The card lists one row per contact (GET /jobs group=contact), so it
+        # counts contacts (each contact's newest job, same grouping); notcalled_jobs
+        # keeps the job count.
         if stats["notcalled_jobs"]:
-            g = contact_group_subquery(
-                [*stat_conds, not_(job_called_expr()), not_(contact_call_exists())]
-            )
+            g = contact_group_subquery([*stat_conds, *job_not_called_conds()])
             stats["notcalled"] = int((await self._db.execute(
                 select(func.count()).select_from(g).where(g.c.rn == 1)
             )).scalar_one() or 0)
@@ -1394,20 +1414,14 @@ class HarvestRunService:
             .where(*stat_conds),
             ScrapedJobORM.tenant_id,
         ))).all()
+        # The "Contacts" card is unique_phones: distinct numbers (phone_key) across
+        # every number these jobs show — the Phone logs "Total contacts" counts the same.
         stats.update(unique_contact_counts(
             {"emails": (r.email_id, r.official_email_id, r.company_contact_email),
              "phones": (r.contact_number, r.rec_phone, r.company_contact_phone),
              "linkedin": r.linkedin_profile_url, "poc_name": r.poc_name, "company": r.company}
             for r in contact_rows
         ))
-        # The footer's "Contacts" figure, counted like the Phone logs "Total contacts"
-        # card (phone_verification_service.phone_inventory) but over these jobs only:
-        # each job's own and company-HR number is an entry, each linked recruiter's
-        # number one entry however many jobs share it; values with no digits skipped.
-        job_entries = sum(1 for r in contact_rows
-                          for p in (r.contact_number, r.company_contact_phone) if phone_key(p))
-        recruiters = {r.recruiter_id for r in contact_rows if r.recruiter_id and phone_key(r.rec_phone)}
-        stats["phone_contacts"] = job_entries + len(recruiters)
         return {
             "companies":         companies,
             "job_titles":        job_titles,

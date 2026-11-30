@@ -149,7 +149,7 @@ def _render_body(
         lines += "\n"
     if insights:
         ps = g("per_source", {})
-        lines += "Source breakdown\n"
+        lines += "Source breakdown (unique contacts)\n"
         for src in ("LinkedIn", "Naukri", "Dice"):
             s = ps.get(src, {})
             if s.get("jobs"):
@@ -501,9 +501,11 @@ def _render_body_html(
     # ── Insights ─────────────────────────────────────────────────────────
     g = (insights or {}).get
     ps = g("per_source", {})
-    with_email = g("with_email", 0)
-    with_phone = g("with_phone", 0)
-    with_linkedin = g("with_linkedin", 0)
+    # Total row = distinct contacts across all sources (same as the UI's Emails /
+    # Contacts cards); with_* (jobs with the channel) only for older insights dicts.
+    uniq_email = g("unique_emails", g("with_email", 0))
+    uniq_phone = g("unique_phones", g("with_phone", 0))
+    uniq_linkedin = g("unique_linkedin", g("with_linkedin", 0))
     apollo_credits_run = g("apollo_credits_run")  # this run's API enrichment credits
     # One denominator everywhere (hero, Total row, gauges): distinct postings.
     total = g("total", total_jobs) if insights else total_jobs
@@ -618,10 +620,15 @@ def _render_body_html(
     src_rows += (
         "<tr>" + _src_td("Total", "left", last=True)
         + "".join(_src_td(_esc(v), "center", last=True)
-                  for v in (total, with_email, with_phone, with_linkedin))
+                  for v in (total, uniq_email, uniq_phone, uniq_linkedin))
         + "</tr>"
     )
-    breakdown = _section_title("Source Breakdown") + _table(src_rows)
+    breakdown = (
+        _section_title("Source Breakdown") + _table(src_rows)
+        + f'<div style="font-size:11px;color:{_MUTED};margin-top:10px;">'
+        "Email / Phone / LinkedIn are unique contacts (job poster, recruiter and "
+        "company HR contact) — a contact on several jobs counts once.</div>"
+    )
 
     # ── Apollo credits ───────────────────────────────────────────────────
     apollo_html = ""

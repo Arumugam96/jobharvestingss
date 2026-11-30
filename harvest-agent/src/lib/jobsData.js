@@ -116,8 +116,8 @@ export function jobContact(j) {
 /* ── Unique contacts ───────────────────────────────────────────────────── */
 // Several jobs often share one contact (a recruiter with many postings), so the
 // header stats count distinct contacts, not jobs. Same keys as the backend's
-// app/core/contact_keys.py, so the run view, the Harvested Jobs footer and the
-// Phone logs "Total contacts" card all agree.
+// app/core/contact_keys.py, so the run view, the jobs pages' Emails / Contacts /
+// LinkedIn cards and the Phone logs "Total contacts" card all agree.
 
 /** Trailing 10 digits of a number (all digits when shorter); "" when it has none. */
 export const phoneKey = (v) => {

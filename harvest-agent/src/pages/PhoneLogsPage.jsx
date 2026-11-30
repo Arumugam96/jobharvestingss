@@ -530,7 +530,8 @@ function usePagedFetch(fetcher, params, reloadKey, errorText) {
   return { data, loading, error };
 }
 
-/** "Total phones" drill-down: every job poster / company HR / recruiter number held. */
+/** "Total contacts" drill-down: one row per DISTINCT job poster / company HR / recruiter
+ *  number held (its newest job entry shown); `occurrences` = how many places hold it. */
 function PhonesPanel({ reloadKey, exportRef, onLogged }) {
   const [source, setSource] = useState("");
   const [page, setPage] = useState(1);
@@ -547,8 +548,8 @@ function PhonesPanel({ reloadKey, exportRef, onLogged }) {
     const all = await fetchAllPages(getPhoneInventory, { source, q });
     return {
       name: `phone-contacts${source ? `-${source}` : ""}-${today()}`, sheet: "Contacts",
-      head: ["Phone", "Source", "Name", "Job title", "Company", "Added"],
-      rows: all.map((r) => [r.phone, PHONE_SOURCES[r.source]?.label || r.source, r.name, r.job_title, r.company, fmtTime(r.added_at)]),
+      head: ["Phone", "Source", "Name", "Job title", "Company", "Added", "Appears in"],
+      rows: all.map((r) => [r.phone, PHONE_SOURCES[r.source]?.label || r.source, r.name, r.job_title, r.company, fmtTime(r.added_at), r.occurrences || 1]),
     };
   };
 
@@ -580,6 +581,10 @@ function PhonesPanel({ reloadKey, exportRef, onLogged }) {
                   <tr key={`${row.source}-${row.job_id || row.recruiter_id}-${i}`} className="ha-row">
                     <td className="ha-td" style={{ whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums", color: C.text }}>
                       {row.phone}
+                      {row.occurrences > 1 && (
+                        <span title={`This number appears in ${row.occurrences} places (jobs / company HR / recruiter) — counted once`}
+                          style={{ marginLeft: 6, fontSize: 11, fontWeight: 600, color: C.textSoft }}>×{row.occurrences}</span>
+                      )}
                       <LogCallShield jobId={row.job_id} phone={row.phone} phoneSource={row.source}
                         pocName={row.name} company={row.company} onLogged={onLogged} />
                     </td>

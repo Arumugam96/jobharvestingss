@@ -3,9 +3,11 @@
 Several jobs often share one contact (a recruiter with ten postings, one poster on
 three jobs), so "jobs with a phone" overstates how many people can be reached.
 These keys decide when two stored values are the same contact. Every unique-contact
-figure in the UI — the Harvested Jobs footer (GET /jobs/facets), the run-detail
-header (mirrored in harvest-agent/src/lib/jobsData.js uniqueContactStats) and the
-Phone logs "Total contacts" card — counts distinct keys, so they all agree.
+figure in the UI — the Harvested Jobs / My Workspace / Demand Jobs Emails, Contacts
+and LinkedIn cards (GET /jobs/facets unique_*), the run-detail header (mirrored in
+harvest-agent/src/lib/jobsData.js uniqueContactStats) and the Phone logs "Total
+contacts" card (phone_verification_service.phone_inventory) — counts distinct keys,
+so they all agree.
 
 A value whose key is "" (blank, or a phone with no digits such as "n/a") is not a
 contact at all and never counts.

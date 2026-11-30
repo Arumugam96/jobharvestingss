@@ -64,7 +64,7 @@ from app.services.harvest_run_service import (
 from app.services.harvest_backup_service import write_harvest_backup
 from app.services import run_guard
 from app.services.job_tracker import JobTracker
-from app.services.reenrichment_service import run_reenrichment_sweep
+from app.services.reenrichment_service import run_reenrichment_sweep  # noqa: F401 — sweep disabled below; kept for tests' monkeypatch
 from app.services.report_service import compute_harvest_insights, merged_job_dicts
 from app.services.run_history_service import RunHistoryService
 from app.services.source_status import (
@@ -433,13 +433,14 @@ async def _run_harvest_background_impl(
     # run because the LLM was down. Runs before scraping so a recovered LLM
     # backfills the backlog; bounded by REENRICHMENT_SWEEP_LIMIT and self-limiting
     # if the LLM is still down. Never raises — a sweep failure must not block the run.
-    try:
-        JobTracker.update(job_id, progress=5, message="Re-enriching earlier jobs…")
-        sweep = await run_reenrichment_sweep()
-        if sweep.get("done") or sweep.get("expired"):
-            log.info("harvest_reenrichment_sweep", **sweep)
-    except Exception as exc:
-        log.warning("harvest_reenrichment_sweep_failed", error=str(exc))
+    # Disabled for now (re-enable by uncommenting the block below).
+    # try:
+    #     JobTracker.update(job_id, progress=5, message="Re-enriching earlier jobs…")
+    #     sweep = await run_reenrichment_sweep()
+    #     if sweep.get("done") or sweep.get("expired"):
+    #         log.info("harvest_reenrichment_sweep", **sweep)
+    # except Exception as exc:
+    #     log.warning("harvest_reenrichment_sweep_failed", error=str(exc))
 
     JobTracker.update(job_id, progress=10, message="Starting orchestrator")
 

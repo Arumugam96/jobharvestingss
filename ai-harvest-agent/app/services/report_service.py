@@ -11,12 +11,12 @@ official_email_id/contact_number when the job row itself scraped none.
 from __future__ import annotations
 
 import json
-import re
 from datetime import datetime, timezone
 from typing import Any
 
 import structlog
 
+from app.core.contact_keys import email_key, linkedin_key, phone_key, unique_contact_counts
 from app.core.job_url import posting_key
 from app.models.harvest_run import ScrapedJobORM
 from app.services.excel_export_service import ExcelExportService
@@ -69,17 +69,6 @@ def build_excel_report_bytes(job_dicts: list[dict[str, Any]]) -> bytes:
 def _has(value: Any) -> bool:
     """True when ``value`` is non-empty after stripping whitespace (None/"" → False)."""
     return bool(value and str(value).strip())
-
-
-_DIGITS_RE = re.compile(r"\D")
-
-
-def _norm_phone(raw: str | None) -> str:
-    """Strip a phone string to its trailing 10 digits for dedup."""
-    if not raw:
-        return ""
-    digits = _DIGITS_RE.sub("", str(raw).strip())
-    return digits[-10:] if len(digits) >= 10 else digits
 
 
 def _contact_score(job: ScrapedJobORM) -> int:
@@ -137,25 +126,44 @@ def compute_harvest_insights(jobs: list[ScrapedJobORM]) -> dict[str, Any]:
     Counts are over every ROW: ``total`` is the raw row count and a posting found
     on two sources counts once per source (the distinct_postings collapse — and its
     ``total_rows`` / ``cross_source_duplicates`` keys — was dropped on purpose by
-    the "harvest total count bug fix"). Phones are still counted once per number.
-    ``apollo_enriched`` counts postings whose contact came from an Apollo-sourced
-    recruiter — NOT credits spent (see apollo_budget.credits_between)."""
+    the "harvest total count bug fix").
+
+    Contact columns match the run-detail header and the Harvested Jobs cards
+    (GET /jobs/facets unique_*, harvest-agent/src/lib/jobsData.js
+    uniqueContactStats): every email / phone a job shows — the job's own scraped
+    value, its linked recruiter's enriched value AND the Company-tagged HR contact
+    (company_contact_email / company_contact_phone) — counted as DISTINCT contacts
+    (app.core.contact_keys), so a recruiter on ten jobs counts once. LinkedIn is the
+    scraped poster profile URL, as in the UI.
+
+      * ``per_source[src]["email" | "phone" | "linkedin"]`` — distinct contacts
+        within that source (``jobs_with_email`` / ``jobs_with_phone`` keep the
+        jobs-that-have-one counts).
+      * ``unique_emails`` / ``unique_phones`` / ``unique_linkedin`` — distinct
+        across ALL sources, so a contact found on two sources counts once (the
+        Total row can be less than the per-source sum).
+      * ``with_email`` / ``with_phone`` / ``with_linkedin`` — JOBS with that channel
+        (same predicates as the /jobs contact filter).
+
+    ``with_contact`` / ``apollo_enriched`` / ``local_llm_contacts`` cover the
+    poster/recruiter contact only (provenance is the recruiter's
+    enrichment_source). ``apollo_enriched`` counts postings whose contact came from
+    an Apollo-sourced recruiter — NOT credits spent (see
+    apollo_budget.credits_between)."""
     # total_rows = len(jobs)
     # jobs, cross_source_duplicates = distinct_postings(jobs)
     total = len(jobs)
     linkedin = naukri = dice = 0
     with_email = with_phone = with_contact = with_linkedin = 0
     apollo_enriched = local_llm_contacts = 0
-    seen_phones: set[str] = set()
-    seen_phones_per_src: dict[str, set[str]] = {
-        "LinkedIn": set(), "Naukri": set(), "Dice": set(),
-    }
 
     src_stats: dict[str, dict[str, int]] = {
-        "LinkedIn": {"jobs": 0, "email": 0, "phone": 0, "linkedin": 0, "poster_name": 0},
-        "Naukri":   {"jobs": 0, "email": 0, "phone": 0, "linkedin": 0, "poster_name": 0},
-        "Dice":     {"jobs": 0, "email": 0, "phone": 0, "linkedin": 0, "poster_name": 0},
+        src: {"jobs": 0, "email": 0, "phone": 0, "linkedin": 0, "poster_name": 0,
+              "jobs_with_email": 0, "jobs_with_phone": 0}
+        for src in ("LinkedIn", "Naukri", "Dice")
     }
+    all_contacts: list[dict[str, Any]] = []
+    src_contacts: dict[str, list[dict[str, Any]]] = {src: [] for src in src_stats}
 
     for j in jobs:
         src = j.source or ""
@@ -169,40 +177,52 @@ def compute_harvest_insights(jobs: list[ScrapedJobORM]) -> dict[str, Any]:
             dice += 1
 
         recruiter = j.recruiter
-        has_email = _has(j.email_id) or _has(getattr(recruiter, "official_email_id", ""))
-        job_phone = j.contact_number if _has(j.contact_number) else None
-        rec_phone = getattr(recruiter, "contact_number", "") if recruiter else None
-        rec_phone = rec_phone if _has(rec_phone) else None
-        phone_norm = _norm_phone(job_phone) or _norm_phone(rec_phone)
-        has_phone = bool(phone_norm)
-        has_li = _has(j.linkedin_profile_url) or _has(getattr(recruiter, "linkedin_profile_url", ""))
-        has_name = _has(j.job_poster_name) or _has(getattr(recruiter, "name", ""))
+        # Every value the UI's jobContact() shows: scraped, recruiter, company HR contact.
+        emails = (j.email_id, getattr(recruiter, "official_email_id", None),
+                  getattr(j, "company_contact_email", None))
+        phones = (j.contact_number, getattr(recruiter, "contact_number", None),
+                  getattr(j, "company_contact_phone", None))
+        contact = {
+            "emails": emails, "phones": phones, "linkedin": j.linkedin_profile_url,
+            # The UI's POC: the poster's name, else the Company-tagged contact's.
+            "poc_name": (j.job_poster_name or "").strip()
+            or (getattr(j, "company_contact_name", None) or "").strip(),
+            "company": j.company,
+        }
+        all_contacts.append(contact)
 
-        if has_email:
-            with_email += 1
-        if has_phone and phone_norm not in seen_phones:
-            seen_phones.add(phone_norm)
-            with_phone += 1
-        if has_li:
-            with_linkedin += 1
+        has_email = any(email_key(e) for e in emails)
+        has_phone = any(phone_key(p) for p in phones)
+        has_li = bool(linkedin_key(j.linkedin_profile_url))
+        has_name = _has(j.job_poster_name) or _has(getattr(recruiter, "name", ""))
+        # Poster/recruiter contact only — the provenance split below is about the
+        # recruiter's enrichment source, which the company HR contact doesn't have.
+        has_poster_contact = any(email_key(e) for e in emails[:2]) or any(
+            phone_key(p) for p in phones[:2]
+        )
+
+        with_email += has_email
+        with_phone += has_phone
+        with_linkedin += has_li
 
         if src in src_stats:
-            if has_email:
-                src_stats[src]["email"] += 1
-            if has_phone and phone_norm not in seen_phones_per_src.get(src, set()):
-                seen_phones_per_src.setdefault(src, set()).add(phone_norm)
-                src_stats[src]["phone"] += 1
-            if has_li:
-                src_stats[src]["linkedin"] += 1
-            if has_name:
-                src_stats[src]["poster_name"] += 1
+            src_contacts[src].append(contact)
+            src_stats[src]["jobs_with_email"] += has_email
+            src_stats[src]["jobs_with_phone"] += has_phone
+            src_stats[src]["poster_name"] += has_name
 
-        if has_email or has_phone:
+        if has_poster_contact:
             with_contact += 1
             if getattr(recruiter, "enrichment_source", "") == "apollo":
                 apollo_enriched += 1
             else:
                 local_llm_contacts += 1
+
+    for src, rows in src_contacts.items():
+        uniq = unique_contact_counts(rows)
+        src_stats[src]["email"] = uniq["unique_emails"]
+        src_stats[src]["phone"] = uniq["unique_phones"]
+        src_stats[src]["linkedin"] = uniq["unique_linkedin"]
 
     return {
         "total":               total,
@@ -215,6 +235,7 @@ def compute_harvest_insights(jobs: list[ScrapedJobORM]) -> dict[str, Any]:
         "with_email":          with_email,
         "with_phone":          with_phone,
         "with_linkedin":       with_linkedin,
+        **unique_contact_counts(all_contacts),
         "with_contact":        with_contact,
         "local_llm_contacts":  local_llm_contacts,
         "apollo_enriched":     apollo_enriched,

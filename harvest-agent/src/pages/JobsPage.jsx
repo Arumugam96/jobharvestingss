@@ -38,7 +38,8 @@ const BUCKETS = {
   ambiguous: { label: "Needs review",      color: "#D97706",   params: { hiring_entity: "Ambiguous" } },
   // My Workspace only: has the job been phoned yet (any logged call in Phone logs)?
   // "Contact already called": no call of its own, but its contact (same number +
-  // company) was called on another job. "Not called yet" lists one row per contact.
+  // company) was called on another job. "Not called yet": jobs WITH a phone number
+  // and neither kind of call, one row per contact (phone-less jobs are in no call card).
   notcalled: { label: "Not called yet",    color: "#DC2626",   params: { called: "no", group: "contact" }, library: true },
   contactcalled: { label: "Contact already called", color: "#0E7490", params: { called: "contact" }, library: true },
   called:    { label: "Called",            color: "#047857",   params: { called: "yes" }, library: true },
@@ -434,7 +435,7 @@ export default function JobsPage({ onNavigate, onBack, onView, pageSizeSel, onPa
                 aria-pressed={active}
                 title={card.key === "all" ? "Show all jobs"
                   : card.key === "notcalled"
-                    ? `${card.value} contact${card.value === 1 ? "" : "s"} nobody has called (${stats.notcalled_jobs ?? card.value} jobs) — one row per contact`
+                    ? `${card.value} contact${card.value === 1 ? "" : "s"} with a phone number nobody has called (${stats.notcalled_jobs ?? card.value} jobs) — one row per contact. Jobs without a phone number aren't counted.`
                     : `Filter jobs to ${card.label}`}
                 onClick={() => setBucket((b) => (b === card.key ? "all" : card.key))}
                 style={active ? { boxShadow: `inset 0 0 0 2px ${card.color}` } : undefined}
@@ -446,8 +447,8 @@ export default function JobsPage({ onNavigate, onBack, onView, pageSizeSel, onPa
           {[
             { key: "emails", value: stats.unique_emails ?? stats.with_email ?? 0, label: "Emails", color: C.primary,
               title: `Distinct email addresses on these jobs. Jobs with email: ${stats.with_email || 0} (${stats.with_poster_email || 0} job/recruiter · ${stats.with_company_email || 0} company contact)` },
-            { key: "contacts", value: stats.phone_contacts ?? stats.unique_phones ?? stats.with_phone ?? 0, label: "Contacts", color: C.secondary,
-              title: `Contacts = phone numbers on these jobs, counted like Phone logs → Total contacts. Jobs with: ${stats.with_email || 0} email (${stats.with_poster_email || 0} job/recruiter · ${stats.with_company_email || 0} company contact) · ${stats.with_phone || 0} phone · ${stats.with_linkedin || 0} LinkedIn` },
+            { key: "contacts", value: stats.unique_phones ?? stats.with_phone ?? 0, label: "Contacts", color: C.secondary,
+              title: `Distinct phone numbers on these jobs (a number shared by several jobs or a recruiter counts once). Jobs with: ${stats.with_email || 0} email (${stats.with_poster_email || 0} job/recruiter · ${stats.with_company_email || 0} company contact) · ${stats.with_phone || 0} phone · ${stats.with_linkedin || 0} LinkedIn` },
             { key: "linkedin", value: stats.unique_linkedin ?? stats.with_linkedin ?? 0, label: "LinkedIn", color: "#0A66C2",
               title: `Distinct LinkedIn profiles on these jobs. Jobs with LinkedIn: ${stats.with_linkedin || 0}` },
           ].map((card) => (
