@@ -874,6 +874,7 @@ async def _run_harvest_background_impl(
     # The run stays "running" (scrape_completed_at marks the scrape end) until
     # this phase finishes, so the duration covers it and a restart mid-phase is
     # reconciled as success (fail_stale_running). A user stop skips it entirely.
+    post_started_at = datetime.now(timezone.utc)
     if not stopped:
         post_msg = "Post-harvest: Resdex search & outreach…"
         JobTracker.update(job_id, progress=80, message=post_msg)
@@ -915,6 +916,19 @@ async def _run_harvest_background_impl(
         except Exception as exc:
             log.exception("harvest_post_resdex_sweep_failed", error=str(exc))
         phase_timings["resdex_sweep_s"] = round(time.monotonic() - t0, 1)
+
+        # Apollo phones requested by THIS run's outreach arrive asynchronously (webhook,
+        # usually minutes later). Wait for them (bounded) and re-read the rows so the
+        # report carries the delivered numbers — the snapshot above predates outreach.
+        t0 = time.monotonic()
+        waited = await _wait_for_outreach_phones(
+            post_started_at, job_id=job_id, run_pk=run_pk, log=log,
+        )
+        if waited:
+            phase_timings["phone_wait_s"] = round(time.monotonic() - t0, 1)
+            run_rows, report_dicts, pending_dicts = await _reload_report_rows(
+                run_pk, run_rows, report_dicts, pending_runs, pending_dicts, log=log,
+            )
 
     # ── Final status: only now is the run complete ───────────────────────────
     finished = result.completed_at if stopped else datetime.now(timezone.utc)
@@ -1125,6 +1139,88 @@ async def _run_harvest_background_impl(
             log.info("phone_insights_scheduled", run_id=run_id, run_at=str(insights_run_at))
     except Exception as exc:
         log.warning("phone_insights_schedule_failed", run_id=run_id, error=str(exc))
+
+
+_PHONE_WAIT_POLL_S = 15
+
+
+async def _wait_for_outreach_phones(
+    since: datetime, *, job_id: str, run_pk: str | None, log: Any,
+) -> bool:
+    """Block until every Apollo phone request this run's outreach created (pending
+    rows, source="outreach", requested since the post-harvest phase began) is settled,
+    or ``HARVEST_REPORT_PHONE_WAIT_S`` (default 300 s) passes. Returns True when there
+    was anything to wait for (→ the caller re-reads the rows). Honours a stop request.
+    Never raises."""
+    from app.services.apollo_phone_service import count_pending_since
+
+    limit = max(0, int(get_settings().harvest_report_phone_wait_s or 0))
+    if limit == 0:
+        return False
+    try:
+        pending = await count_pending_since(since, source="outreach")
+        if not pending:
+            return False
+        log.info("harvest_report_phone_wait_start", pending=pending, limit_s=limit)
+        deadline = time.monotonic() + limit
+
+        async def _status(n: int) -> None:
+            # Message changes every poll (count / time left) so the UI stall watchdog,
+            # which keys on the message, doesn't flag this wait as "no progress".
+            left = max(0, int(deadline - time.monotonic()))
+            msg = (f"Waiting for Apollo phone numbers before the report email — "
+                   f"{n} pending, {left // 60}m {left % 60:02d}s left…")
+            JobTracker.update(job_id, progress=90, message=msg)
+            if run_pk:
+                await db_write(lambda db: HarvestRunService(db).update_run(
+                    run_pk, progress=90, message=msg,
+                ))
+
+        await _status(pending)
+        while pending and time.monotonic() < deadline and not run_guard.is_stop_requested():
+            await asyncio.sleep(min(_PHONE_WAIT_POLL_S, max(1.0, deadline - time.monotonic())))
+            now_pending = await count_pending_since(since, source="outreach")
+            pending = pending if now_pending is None else now_pending
+            if pending:
+                await _status(pending)
+        log.info("harvest_report_phone_wait_done", still_pending=pending)
+        return True
+    except Exception as exc:
+        log.warning("harvest_report_phone_wait_failed", error=str(exc))
+        return False
+
+
+async def _reload_report_rows(
+    run_pk: str | None,
+    run_rows: list,
+    report_dicts: list[dict],
+    pending_runs: list,
+    pending_dicts: list[dict],
+    *,
+    log: Any,
+) -> tuple[list, list[dict], list[dict]]:
+    """Re-read this run's (and merged stopped runs') rows after the phone wait, so the
+    report picks up delivered numbers. Keeps the earlier snapshot on any failure."""
+    if not run_pk:
+        return run_rows, report_dicts, pending_dicts
+    try:
+        fresh = list(
+            await db_read(lambda db: HarvestRunService(db).list_jobs_for_run(run_pk)) or []
+        )
+        if fresh:
+            run_rows, report_dicts = fresh, merged_job_dicts(fresh)
+        if pending_runs:
+            fresh_pending: list[dict] = []
+            for pend in pending_runs:
+                rows = await db_read(
+                    lambda db, pend_pk=pend.id: HarvestRunService(db).list_jobs_for_run(pend_pk)
+                ) or []
+                fresh_pending.extend(merged_job_dicts(rows))
+            if fresh_pending:
+                pending_dicts = fresh_pending
+    except Exception as exc:
+        log.warning("harvest_report_reload_failed", error=str(exc))
+    return run_rows, report_dicts, pending_dicts
 
 
 async def _apollo_credits_since(started_at: datetime, log: Any) -> int | None:

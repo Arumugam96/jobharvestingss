@@ -487,6 +487,8 @@ class Settings(BaseSettings):
     public_base_url: str = ""
     outreach_track_engagement: bool = True
     outreach_auto_send_on_harvest: bool = True
+    
+    harvest_report_phone_wait_s: int = 300
     outreach_auto_reply_to: str = ""
     outreach_extra_reply_to: str = ""
 

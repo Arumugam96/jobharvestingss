@@ -146,6 +146,20 @@ async def pending_phone_credits_for_purpose(purpose: str | None) -> int:
     return (await db_read(_q) or 0) * phone_cost()
 
 
+async def count_pending_since(since: datetime, *, source: str) -> int | None:
+    """Pending ``source`` phone requests created at/after ``since`` (all tenants).
+    The harvest report waits on these (source="outreach", since = start of the run's
+    post-harvest phase). None when the DB read failed."""
+    async def _q(db: AsyncSession) -> int:
+        stmt = select(func.count()).select_from(ApolloPhoneRequestORM).where(
+            ApolloPhoneRequestORM.status == PENDING,
+            ApolloPhoneRequestORM.source == source,
+            ApolloPhoneRequestORM.requested_at >= since,
+        )
+        return int((await db.execute(stmt)).scalar() or 0)
+    return await db_read(_q)
+
+
 def mask_phone(number: str | None) -> str:
     """``+1******0116`` — for logs / reports (never print a delivered number in full)."""
     n = str(number or "")
