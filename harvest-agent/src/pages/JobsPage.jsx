@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
-import { Wrench, ArrowLeft, XCircle } from "lucide-react";
+import { Wrench, ArrowLeft, XCircle, Plus } from "lucide-react";
 import { getJobs, getJobsFacets, ApiError, downloadJsonUrl, downloadExcelUrl } from "../api";
 import { C } from "../theme";
 import { Select /* , StatCard */ } from "../components/ui";
 import ExportButton from "../components/ExportButton";
+import AddJobModal from "../components/AddJobModal";
 import JobsTable, { PAGE_SIZE_OPTIONS } from "../components/JobsTable";
 import { mapApiJob, fetchAllJobs, jobContact, pocKindLabel, partSourceLabel } from "../lib/jobsData";
 import { csvCell } from "../lib/csv";
@@ -70,7 +71,10 @@ export default function JobsPage({ onNavigate, onBack, onView, pageSizeSel, onPa
   const jobsViewRef = demand ? DEMAND_VIEW : library ? LIBRARY_VIEW : sharedViewRef;
   // Tenants without the rules feature (e.g. the India client) shouldn't see the
   // Rule Engine shortcut — FeatureGate would bounce the navigation anyway.
-  const { hasFeature } = useTenant();
+  const { hasFeature, canViewPhoneLogs } = useTenant();
+  // My Workspace "Add job" (admins + business leads — POST /jobs/manual 403s others).
+  const canAddJob = library && canViewPhoneLogs;
+  const [addingJob, setAddingJob] = useState(false);
   const location = useLocation();
   // Seed from the persistent cache when we're returning to the SAME view (its URL
   // search matches what the cached rows were fetched for) — so the list renders
@@ -360,6 +364,22 @@ export default function JobsPage({ onNavigate, onBack, onView, pageSizeSel, onPa
           </p>
         </div>
         <div className="ha-pagehead-actions">
+          {canAddJob && (
+            <button
+              className="ha-btn"
+              onClick={() => setAddingJob(true)}
+              title="Add a job by hand — it is assigned to you"
+              style={{
+                display: "inline-flex", alignItems: "center", gap: 7,
+                height: 36, padding: "0 26px", minWidth: 150, justifyContent: "center", borderRadius: 999,
+                fontSize: 13.5, fontWeight: 700, color: "#fff",
+                border: `1px solid ${C.primary}`, background: C.primary,
+                cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap",
+              }}
+            >
+              <Plus size={15} /> Add job
+            </button>
+          )}
           {/* Shown to every role (business leads included) — a solid, accented pill so
               it isn't missed among the header actions. A plain click opens it in this
               tab (Back returns to this list); Ctrl/Cmd/middle-click opens a new tab. */}
@@ -482,7 +502,9 @@ export default function JobsPage({ onNavigate, onBack, onView, pageSizeSel, onPa
           urlState={urlState}
           lockedSource={demand ? DEMAND_SOURCE : ""}
           emptyMessage={library
-            ? "Your workspace is empty. Self-assign jobs from the Harvested Jobs page to add them here."
+            ? (canAddJob
+              ? "Your workspace is empty. Self-assign jobs from the Harvested Jobs page, or use Add job to enter one by hand."
+              : "Your workspace is empty. Self-assign jobs from the Harvested Jobs page to add them here.")
             : demand
               ? "No Demand jobs match your search. Upload or add requirements from New search."
               : "No postings match your search. Run a harvest from the Rule Engine to collect jobs."}
@@ -492,6 +514,13 @@ export default function JobsPage({ onNavigate, onBack, onView, pageSizeSel, onPa
           <span>Showing {pageJobs.length} of {pageTotal} matching posting{plural(pageTotal)}</span>
         </div>
       </div>
+      {addingJob && (
+        <AddJobModal
+          onAdded={refresh}
+          onOpenJob={(id) => { setAddingJob(false); onNavigate(`jobs/${encodeURIComponent(id)}`); }}
+          onClose={() => setAddingJob(false)}
+        />
+      )}
     </main>
   );
 }

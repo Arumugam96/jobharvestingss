@@ -44,10 +44,6 @@ class UnifiedJob:
     skills:          list[str]
     work_mode:       str        # "remote" | "hybrid" | "onsite" | "not_specified"
     source:          str        # "LinkedIn" | "Naukri" | "Dice"
-
-    # Sanitized rich HTML of the description container (LinkedIn only for now);
-    # kept separate from the plain-text job_description so the JSON/Excel reports
-    # stay tag-free. Empty for sources/jobs without a captured container.
     job_description_html: str = ""
 
     # Present on LinkedIn/Dice's scraped dataclasses; persisted to

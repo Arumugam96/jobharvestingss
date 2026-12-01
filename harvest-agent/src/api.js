@@ -177,6 +177,18 @@ export function updateJob(jobId, body) {
   });
 }
 
+/** POST /jobs/manual — add a job by hand (My Workspace "Add job"; admins and
+ * business leads). Only job_title + company are required; the job gets source
+ * "Manual" and is assigned to the caller. Returns { job: <GET /jobs/{id} shape> };
+ * 409 { detail: { message, existing_job_id } } when the job link already exists,
+ * 422 bad value, 403 not allowed. */
+export function createManualJob(body) {
+  return request("/jobs/manual", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
 // ── Company classification (admins only — 403 otherwise) ─────────────────────
 
 /** GET /company-overrides — the tenant's company classification overrides, newest

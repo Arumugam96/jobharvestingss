@@ -59,6 +59,7 @@ from app.routes.frontend_routes import router as frontend_router
 from app.routes.job_assignment_routes import router as job_assignment_router
 from app.routes.job_comment_routes import router as job_comment_router
 from app.routes.job_edit_routes import router as job_edit_router
+from app.routes.manual_job_routes import router as manual_job_router
 from app.routes.company_classification_routes import router as company_classification_router
 from app.routes.phone_verification_routes import router as phone_verification_router
 from app.routes.prospect_routes import router as prospect_intelligence_router
@@ -1139,6 +1140,7 @@ def create_app() -> FastAPI:
     app.include_router(job_assignment_router, dependencies=protected)         # POST/DELETE /jobs/{id}/assign ("Assign to me")
     app.include_router(job_comment_router, dependencies=protected)            # /jobs/{id}/comments, /jobs/comments/latest (My Workspace)
     app.include_router(job_edit_router, dependencies=protected)               # PATCH /jobs/{id} (edit job details)
+    app.include_router(manual_job_router, dependencies=protected)             # POST /jobs/manual (Add job on My Workspace)
     app.include_router(company_classification_router, dependencies=protected) # /company-overrides, /classification-keywords (admins)
     app.include_router(phone_verification_router, dependencies=protected)     # /jobs/{id}/phone-verification, /phone-verifications/* (call log + follow-ups)
     app.include_router(run_harvest_agent_router, dependencies=protected)      # POST /run-harvest-agent, GET /harvest-status/{id}, /run-history

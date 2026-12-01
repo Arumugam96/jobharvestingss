@@ -217,23 +217,23 @@ class LeadIntelligenceOrchestrator:
                 # This allows Chrome to keep running while Playwright reuses the session.
                 _naukri_storage_state: str | None = None
                 try:
-                    from app.services.chrome_session_extractor import extract_naukri_session as _extract_cdp
-                    _cdp_result = await _extract_cdp()
-                    if _cdp_result.get("status") == "ready":
-                        _naukri_storage_state = _cdp_result.get("session_file")
+                    from app.services.chrome_session_extractor import extract_naukri_session
+                    naukri_session_state = await extract_naukri_session()
+                    if naukri_session_state.get("status") == "ready":
+                        _naukri_storage_state = naukri_session_state.get("session_file")
                         logger.info(
                             "naukri_session_restored_successfully",
                             session_file  = _naukri_storage_state,
-                            cookies_found = _cdp_result.get("cookies_found"),
+                            cookies_found = naukri_session_state.get("cookies_found"),
                             message       = "Naukri session restored — reusing authenticated Chrome profile",
                         )
                     else:
                         # Not logged in or action required
                         logger.warning(
                             "naukri_cdp_not_authenticated",
-                            status  = _cdp_result.get("status"),
-                            message = _cdp_result.get("message"),
-                            reason  = _cdp_result.get("reason"),
+                            status  = naukri_session_state.get("status"),
+                            message = naukri_session_state.get("message"),
+                            reason  = naukri_session_state.get("reason"),
                         )
                 except Exception as _ce:
                     logger.warning(
