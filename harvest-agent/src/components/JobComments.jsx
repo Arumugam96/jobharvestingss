@@ -242,10 +242,10 @@ const SOURCE_LABEL = { call: "Call remarks", comment: "Comment", note: "Assignme
 export function WorkspaceCommentCell({ picked }) {
   if (!picked) return <span style={{ color: "#94A3B8" }}>—</span>;
   return (
-    <div style={{ whiteSpace: "normal" }}>
+    <div style={{ whiteSpace: "normal", minWidth: 0 }}>
+      {/* One line keeps the compact workspace row two lines tall; full text in the tooltip. */}
       <div title={picked.text} style={{
-        color: C.text, fontSize: 13, overflow: "hidden",
-        display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical",
+        color: C.text, fontSize: 13, overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis",
       }}>{picked.text}</div>
       <div className="jcm-src">{SOURCE_LABEL[picked.source]}{picked.by ? ` · ${picked.by}` : ""}</div>
     </div>

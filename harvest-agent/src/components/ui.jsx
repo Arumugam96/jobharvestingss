@@ -444,8 +444,17 @@ export function DualContact({ parts: partsProp, scraped, recruiter, company, fal
 // POC table cell. The job poster renders as plain text; when only the inferred
 // company(+location) HR contact is known, its name keeps the amber Company tag —
 // the same treatment the Email/Mobile cells give that contact.
-export function PocCell({ name, kind }) {
+// `inline` (My Workspace) puts the tag beside the name on one ellipsized line.
+export function PocCell({ name, kind, inline = false }) {
   if (!name) return <span style={{ color: "#94A3B8" }}>—</span>;
+  if (inline) {
+    return (
+      <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+        {kind === "company" && <SrcTag variant="company">Enriched</SrcTag>}
+        <span className="ha-contact-val" title={name}>{name}</span>
+      </span>
+    );
+  }
   if (kind !== "company") return name;
   return (
     <div className="ha-contact-item">
@@ -457,10 +466,21 @@ export function PocCell({ name, kind }) {
 
 // Company-size table cell: a coloured tier badge (Small/Medium/Large/Enterprise)
 // with the employee-count band in a small font beneath it. "—" when unknown.
-export function CompanySizeCell({ band, tier }) {
+// `inline` (My Workspace): one small "Small · 51–200" chip, nothing when unknown.
+export function CompanySizeCell({ band, tier, inline = false }) {
   const count = (band || "").replace(/\s*employees?\s*$/i, "").trim();
-  if (!tier && !count) return <span style={{ color: "#94A3B8" }}>—</span>;
+  if (!tier && !count) return inline ? null : <span style={{ color: "#94A3B8" }}>—</span>;
   const s = SIZE_TIER_STYLE[tier] || { bg: "#F1F5F9", fg: "#475569" };
+  if (inline) {
+    return (
+      <span title={band || tier} style={{
+        flex: "none", background: s.bg, color: s.fg, fontSize: 10.5, fontWeight: 700,
+        padding: "1px 7px", borderRadius: 999, whiteSpace: "nowrap",
+      }}>
+        {[tier || "Unknown", count].filter(Boolean).join(" · ")}
+      </span>
+    );
+  }
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 3, alignItems: "flex-start" }}>
       <span style={{

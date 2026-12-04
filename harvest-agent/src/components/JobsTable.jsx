@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Search, Mail, Lock, Pencil, ExternalLink, UserMinus } from "lucide-react";
+import { Search, Mail, Lock, Pencil, ExternalLink, UserMinus, ArrowUpDown, ArrowUp, ArrowDown } from "lucide-react";
+import RowActionsMenu from "./RowActionsMenu";
+import { phoneCountry } from "../lib/phoneCountry";
 import EmailComposeModal from "./EmailComposeModal";
 import LinkedInMessageModal from "./LinkedInMessageModal";
 import PhoneVerifyModal, {
@@ -28,24 +30,45 @@ const OUTCOME_TONES = {
   bad: { color: "#DC2626", bg: "#FEF2F2" },
 };
 
-// Square icon button for the My Workspace row actions (same as Phone Logs).
-const ROW_ICON_BTN = { width: 30, height: 30, padding: 0, display: "inline-flex", alignItems: "center", justifyContent: "center" };
-
-// My Workspace: the latest call's outcome chip, its details, and who called when.
+// My Workspace: the latest call's outcome chip, then its details + who called when
+// on one line (two lines per row; full text in the tooltips).
 function CallOutcomeCell({ call }) {
   if (!call) return <span style={{ color: "#94A3B8", fontSize: 12.5 }}>Not called yet</span>;
   const t = OUTCOME_TONES[callTone(call.status, call.outcome)] || OUTCOME_TONES.bad;
-  const detail = outcomeDetailText(call.details);
-  const meta = [call.by && `by ${call.by}`, shortDate(call.at), call.inherited && "on another job"].filter(Boolean).join(" · ");
+  const label = callLabel(call.status, call.outcome);
+  const meta = [outcomeDetailText(call.details), call.by && `by ${call.by}`, shortDate(call.at), call.inherited && "on another job"]
+    .filter(Boolean).join(" · ");
   return (
-    <div style={{ whiteSpace: "normal" }}>
-      <span style={{ display: "inline-block", padding: "2px 8px", borderRadius: 6, fontSize: 12.5, fontWeight: 600, color: t.color, background: t.bg }}>
-        {callLabel(call.status, call.outcome)}
+    <div style={{ minWidth: 0 }}>
+      <span title={label} style={{
+        display: "inline-block", maxWidth: "100%", boxSizing: "border-box", verticalAlign: "top",
+        padding: "2px 8px", borderRadius: 6, fontSize: 12.5, fontWeight: 600, color: t.color, background: t.bg,
+        whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis",
+      }}>
+        {label}
       </span>
-      {detail && <div style={{ marginTop: 3, fontSize: 12, color: C.textSoft }}>{detail}</div>}
-      {meta && <div style={{ marginTop: 2, fontSize: 11.5, color: "#94A3B8" }}>{meta}</div>}
+      {meta && <span className="ha-ws-sub" style={{ fontSize: 11.5 }} title={meta}>{meta}</span>}
     </div>
   );
+}
+
+// My Workspace: sort button for the combined "Job title · Company" header (same
+// look/behaviour as SortHeader, without its own <th>).
+function SortBtn({ label, col, sort, setSort }) {
+  const active = sort.col === col;
+  const Glyph = !active ? ArrowUpDown : sort.dir === "asc" ? ArrowUp : ArrowDown;
+  return (
+    <button type="button" className="ha-sortbtn" style={{ color: active ? C.primary : C.textSoft, fontSize: 11, padding: 0 }}
+      onClick={() => setSort((s) => (s.col === col ? { col, dir: s.dir === "asc" ? "desc" : "asc" } : { col, dir: "asc" }))}>
+      {label}<Glyph size={12} />
+    </button>
+  );
+}
+
+// My Workspace: "+91" style phone → "India · +91" (null when not international).
+function phoneCountryText(phone) {
+  const pc = phoneCountry(phone);
+  return pc ? `${pc.country} · ${pc.code}` : "";
 }
 
 // Apollo phone status of the job's recruiter: "Verified" when Apollo marked the
@@ -582,9 +605,11 @@ export default function JobsTable({
     }
   }, []);
 
-  // Columns: Job title, Company, Company size, POC, Email, Mobile, then
-  // Contact, Source, Posted date, Action — or, in My Workspace, Call outcome, Comments.
-  const colCount = workspace ? 9 : 10;
+  // Columns: Job title, Company, Company size, POC, Email, Mobile, Contact, Source,
+  // Posted date, Action. My Workspace is compact (fits at 90% zoom): actions menu,
+  // Job title · Company (+ size), POC (+ title), Email, Mobile (+ country), Call
+  // outcome, Comments.
+  const colCount = workspace ? 7 : 10;
 
   return (
     <>
@@ -620,22 +645,32 @@ export default function JobsTable({
 
       <div className="ha-card" style={{ overflow: "hidden", marginTop: 10 }}>
         <div className="ha-table-scroll">
-          <table className="ha-table" style={{ minWidth }}>
+          <table className={"ha-table" + (workspace ? " ha-table-ws" : "")} style={{ minWidth }}>
             <thead className="ha-thead">
               <tr>
+                {workspace ? (<>
+                  {/* Compact My Workspace: ~1,160px total, so every column shows at 90% zoom. */}
+                  <th className="ha-th" style={{ width: 48, minWidth: 48 }} aria-label="Actions" />
+                  <th className="ha-th" style={{ width: 240, minWidth: 240 }}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <SortBtn label="Job title" col="title" sort={sort} setSort={setSort} />
+                      <span aria-hidden="true">·</span>
+                      <SortBtn label="Company" col="company" sort={sort} setSort={setSort} />
+                    </span>
+                  </th>
+                  <SortHeader label="POC" col="poc" sort={sort} setSort={setSort} width={160} />
+                  <PlainHeader label="Email" width={190} />
+                  <th className="ha-th ha-th-pinl" style={{ width: 180, minWidth: 180 }}>Mobile</th>
+                  <PlainHeader label="Call outcome" width={190} />
+                  <PlainHeader label="Comments" width={150} />
+                </>) : (<>
                 {/* Widths rebalanced so Email gets room for a full address and the pinned
                     Contact column stays visible; contact cells ellipsize within these. */}
-                {workspace && <PlainHeader label="" width={120} />}
                 <SortHeader label="Job title" col="title" sort={sort} setSort={setSort} width={220} />
                 <SortHeader label="Company" col="company" sort={sort} setSort={setSort} width={160} />
                 <PlainHeader label="Company size" width={130} />
                 <SortHeader label="POC" col="poc" sort={sort} setSort={setSort} width={140} />
                 <PlainHeader label="Email" width={230} />
-                {workspace ? (<>
-                  <th className="ha-th ha-th-pinl" style={{ width: 190, minWidth: 190 }}>Mobile</th>
-                  <PlainHeader label="Call outcome" width={230} />
-                  <PlainHeader label="Comments" width={260} />
-                </>) : (<>
                   <PlainHeader label="Mobile" width={190} />
                   <th className="ha-th ha-th-pin" style={{ textAlign: "center", width: 130, minWidth: 130 }}>Contact</th>
                   <SortHeader label="Source" col="source" sort={sort} setSort={setSort} width={100} />
@@ -662,101 +697,107 @@ export default function JobsTable({
                 const assignedTo = assignedOf(j);
                 const locked = !isAdmin && isAssignedToOther(assignedTo, myEmail);
                 const lockedMsg = locked ? `Assigned to ${assignedTo.name}` : "";
+                // Shared by both layouts below.
+                const openPhoneModal = () => setPhoneModal({ job: j, phone: c.phone, phoneSource: c.phoneParts[0]?.variant || "", pocName: c.pocName, pocKind: c.pocKind, email: c.email });
+                const openDetail = () => onView({ mode: "view", job: { ...mapJobToDetail(j), assignedTo } });
+                const ellip = workspace ? { display: "block", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", minWidth: 0 } : null;
+                const titleEl = locked ? (
+                  <span title={`${lockedMsg} — only they can open it`} style={{ display: "inline-flex", alignItems: "center", gap: 6, color: C.textSoft, minWidth: 0 }}>
+                    <Lock size={13} style={{ flex: "none" }} /> <span style={ellip || undefined}>{j.title}</span>
+                  </span>
+                ) : (
+                  // A real link, so ctrl/cmd/shift/middle-click and "Open in new
+                  // tab" work (a fresh tab loads /jobs/:id via GET /jobs/{id}); a
+                  // plain left click stays in-app and passes the row as state.
+                  <a className="ha-link" href={"/jobs/" + encodeURIComponent(j.id)}
+                    title={workspace ? j.title : "View details"} style={ellip || undefined}
+                    onClick={(e) => {
+                      if (!isPlainLeftClick(e)) return;
+                      e.preventDefault();
+                      openDetail();
+                    }}
+                    onKeyDown={(e) => { if (e.key === " ") { e.preventDefault(); openDetail(); } }}>
+                    {j.title}
+                  </a>
+                );
+                const contacted = c.phone && hasEarlierCalls(phoneContacts[c.phone], j.id);
+                const contactBadges = (<>
+                  {contacted && <span style={{ flex: "none" }}><ContactedBadge summary={phoneContacts[c.phone]} /></span>}
+                  {/* "Not called yet" grouped by contact: the rest of this contact's jobs. */}
+                  {j.siblingCount > 0 && (
+                    <span className="pvm-hbadge info" style={{ flex: "none", whiteSpace: "nowrap", cursor: "default" }}
+                      title={`${j.siblingCount} more not-called job${j.siblingCount > 1 ? "s" : ""} from this contact`}>
+                      +{j.siblingCount} job{j.siblingCount > 1 ? "s" : ""}
+                    </span>
+                  )}
+                </>);
+                // A stored result only applies while the row still shows the same number
+                // (by its trailing 10 digits — also an inherited call from another job).
+                const verifyBadge = (
+                  <PhoneVerifyBadge result={callForPhone(phoneVerify[j.id], c.phone)} onEdit={openPhoneModal} />
+                );
+                const flagTag = (
+                  <PhoneFlagTag flags={phoneFlags[c.phone]} phone={c.phone} onRemoved={isAdmin ? refreshPhoneVerifications : undefined} />
+                );
+                const releaseErrorEl = releaseError && releaseError.jobId === j.id && (
+                  <small style={{ display: "block", marginTop: 3, color: "#B91C1C", fontSize: 11, whiteSpace: "normal" }}>{releaseError.text}</small>
+                );
                 return (
                 <tr key={j.id} className={"ha-row" + (locked ? " ajm-locked" : "")}>
-                  {workspace && (
-                    // Same row actions as Phone Logs: edit (call log + comments) and open in a new tab.
-                    <td className="ha-td" style={{ whiteSpace: "nowrap" }}>
-                      <div style={{ display: "inline-flex", gap: 6 }}>
-                        {!locked && (
-                          <button type="button" className="ha-btn ha-btn-secondary" title="Edit call log and comments"
-                            aria-label={`Edit call log and comments for ${j.title}`} style={ROW_ICON_BTN}
-                            onClick={() => setCommentModalJob(j)}>
-                            <Pencil size={14} />
-                          </button>
-                        )}
-                        <a href={"/jobs/" + encodeURIComponent(j.id)} target="_blank" rel="noopener noreferrer"
-                          className="ha-btn ha-btn-secondary" title="Open this job in a new tab"
-                          aria-label={`Open ${j.title} in a new tab`} style={{ ...ROW_ICON_BTN, textDecoration: "none" }}>
-                          <ExternalLink size={14} />
-                        </a>
-                        {assignedTo && (!isAssignedToOther(assignedTo, myEmail) || isAdmin) && (
-                          <button type="button" className="ha-btn ha-btn-secondary" title="Unassign this job"
-                            aria-label={`Unassign ${j.title}`} style={{ ...ROW_ICON_BTN, color: "#B91C1C" }}
-                            onClick={() => releaseJob(j, isAssignedToOther(assignedTo, myEmail) ? assignedTo.name : "")}>
-                            <UserMinus size={14} />
-                          </button>
-                        )}
-                      </div>
-                      {releaseError && releaseError.jobId === j.id && (
-                        <small style={{ display: "block", marginTop: 3, color: "#B91C1C", fontSize: 11, whiteSpace: "normal" }}>{releaseError.text}</small>
-                      )}
+                  {workspace ? (() => {
+                    // Compact My Workspace row: two text lines per cell.
+                    const pocTitle = c.pocKind === "poster" ? j.posterTitle : c.pocKind === "company" ? j.companyContactTitle : "";
+                    const country = phoneCountryText(c.phone);
+                    const canRelease = assignedTo && (!isAssignedToOther(assignedTo, myEmail) || isAdmin);
+                    return (<>
+                    <td className="ha-td">
+                      {/* Same actions as before (edit call log + comments, open in a new
+                          tab, unassign) behind one "⋯" menu. */}
+                      <RowActionsMenu label={`Actions for ${j.title}`} items={[
+                        !locked && { key: "edit", label: "Edit call log & comments", icon: Pencil, onClick: () => setCommentModalJob(j) },
+                        { key: "open", label: "Open in new tab", icon: ExternalLink, href: "/jobs/" + encodeURIComponent(j.id), newTab: true },
+                        canRelease && {
+                          key: "unassign", label: "Unassign job", icon: UserMinus, danger: true, divider: true,
+                          onClick: () => releaseJob(j, isAssignedToOther(assignedTo, myEmail) ? assignedTo.name : ""),
+                        },
+                      ]} />
                     </td>
-                  )}
-                  <td className="ha-td">
-                    {locked ? (
-                      <span title={`${lockedMsg} — only they can open it`} style={{ display: "inline-flex", alignItems: "center", gap: 6, color: C.textSoft }}>
-                        <Lock size={13} style={{ flex: "none" }} /> {j.title}
-                      </span>
-                    ) : (
-                      // A real link, so ctrl/cmd/shift/middle-click and "Open in new
-                      // tab" work (a fresh tab loads /jobs/:id via GET /jobs/{id}); a
-                      // plain left click stays in-app and passes the row as state.
-                      <a className="ha-link" href={"/jobs/" + encodeURIComponent(j.id)}
-                        title="View details"
-                        onClick={(e) => {
-                          if (!isPlainLeftClick(e)) return;
-                          e.preventDefault();
-                          onView({ mode: "view", job: { ...mapJobToDetail(j), assignedTo } });
-                        }}
-                        onKeyDown={(e) => { if (e.key === " ") { e.preventDefault(); onView({ mode: "view", job: { ...mapJobToDetail(j), assignedTo } }); } }}>
-                        {j.title}
-                      </a>
-                    )}
-                  </td>
-                  <td className="ha-td" style={{ color: C.text }}>{j.company}</td>
-                  <td className="ha-td">
-                    <CompanySizeCell band={j.companySize} tier={j.companySizeTier} />
-                  </td>
-                  <td className="ha-td" style={{ color: C.text }}>
-                    {(c.phone && hasEarlierCalls(phoneContacts[c.phone], j.id)) || j.siblingCount > 0 ? (
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <PocCell name={c.pocName} kind={c.pocKind} />
-                        {c.phone && hasEarlierCalls(phoneContacts[c.phone], j.id) && <ContactedBadge summary={phoneContacts[c.phone]} />}
-                        {/* "Not called yet" grouped by contact: the rest of this contact's jobs. */}
-                        {j.siblingCount > 0 && (
-                          <span className="pvm-hbadge info" style={{ flex: "none", whiteSpace: "nowrap", cursor: "default" }}
-                            title={`${j.siblingCount} more not-called job${j.siblingCount > 1 ? "s" : ""} from this contact`}>
-                            +{j.siblingCount} job{j.siblingCount > 1 ? "s" : ""}
-                          </span>
-                        )}
+                    <td className="ha-td">
+                      <div className="ha-ws-line">{titleEl}</div>
+                      <div className="ha-ws-line" style={{ marginTop: 3 }}>
+                        <span className="ha-ws-ellip" style={{ fontSize: 12.5, color: C.text }} title={j.company}>{j.company}</span>
+                        <CompanySizeCell band={j.companySize} tier={j.companySizeTier} inline />
                       </div>
-                    ) : <PocCell name={c.pocName} kind={c.pocKind} />}
-                  </td>
-                  <td className="ha-td">
-                    <DualContact parts={c.emailParts} link="mailto:" cls="ha-mail" />
-                  </td>
-                  <td className={"ha-td" + (workspace ? " ha-td-pinl" : "")} style={{ whiteSpace: "nowrap" }}>
-                    {c.phone && !locked ? (
-                      <div className="pvm-cell">
-                        <PhoneVerifyButton verified={!!callForPhone(phoneVerify[j.id], c.phone, { own: true })}
-                          onClick={() => setPhoneModal({ job: j, phone: c.phone, phoneSource: c.phoneParts[0]?.variant || "", pocName: c.pocName, pocKind: c.pocKind, email: c.email })} />
-                        <div className="pvm-val"><DualContact parts={c.phoneParts} link="tel:" cls="ha-tel" /></div>
-                        {/* A stored result only applies while the row still shows the same number
-                            (by its trailing 10 digits — also an inherited call from another job). */}
-                        <PhoneVerifyBadge result={callForPhone(phoneVerify[j.id], c.phone)}
-                          onEdit={() => setPhoneModal({ job: j, phone: c.phone, phoneSource: c.phoneParts[0]?.variant || "", pocName: c.pocName, pocKind: c.pocKind, email: c.email })} />
-                        <PhoneFlagTag flags={phoneFlags[c.phone]} phone={c.phone} onRemoved={isAdmin ? refreshPhoneVerifications : undefined} />
-                        <ApolloPhoneChip job={j} contact={c} />
+                      {releaseErrorEl}
+                    </td>
+                    <td className="ha-td" style={{ color: C.text }}>
+                      <div className="ha-ws-line">
+                        <PocCell name={c.pocName} kind={c.pocKind} inline />
+                        {contactBadges}
                       </div>
-                    ) : (
-                      <>
+                      {c.pocName && <span className="ha-ws-sub" title={pocTitle || ""}>{pocTitle || "—"}</span>}
+                    </td>
+                    <td className="ha-td">
+                      <DualContact parts={c.emailParts} link="mailto:" cls="ha-mail" />
+                    </td>
+                    <td className="ha-td ha-td-pinl" style={{ whiteSpace: "nowrap" }}>
+                      {c.phone && !locked ? (<>
+                        <div className="pvm-cell" style={{ gap: 6 }}>
+                          <PhoneVerifyButton verified={!!callForPhone(phoneVerify[j.id], c.phone, { own: true })} onClick={openPhoneModal} />
+                          <div className="pvm-val"><DualContact parts={c.phoneParts} link="tel:" cls="ha-tel" /></div>
+                        </div>
+                        <div className="ha-ws-line" style={{ marginTop: 3, flexWrap: "wrap", rowGap: 3 }}>
+                          {country && <span style={{ fontSize: 12, color: C.textSoft }} title="From the number's dialing code">{country}</span>}
+                          {verifyBadge}
+                          {flagTag}
+                          <ApolloPhoneChip job={j} contact={c} />
+                        </div>
+                      </>) : (<>
                         <DualContact parts={c.phoneParts} link="tel:" cls="ha-tel" />
+                        {country && <span className="ha-ws-sub" title="From the number's dialing code">{country}</span>}
                         <ApolloPhoneChip job={j} contact={c} />
-                      </>
-                    )}
-                  </td>
-                  {workspace ? (<>
+                      </>)}
+                    </td>
                     <td className="ha-td">
                       {(() => {
                         const call = callForPhone(phoneVerify[j.id], c.phone);
@@ -777,7 +818,40 @@ export default function JobsTable({
                         })}
                       />
                     </td>
-                  </>) : (<>
+                  </>);
+                  })() : (<>
+                  <td className="ha-td">{titleEl}</td>
+                  <td className="ha-td" style={{ color: C.text }}>{j.company}</td>
+                  <td className="ha-td">
+                    <CompanySizeCell band={j.companySize} tier={j.companySizeTier} />
+                  </td>
+                  <td className="ha-td" style={{ color: C.text }}>
+                    {contacted || j.siblingCount > 0 ? (
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <PocCell name={c.pocName} kind={c.pocKind} />
+                        {contactBadges}
+                      </div>
+                    ) : <PocCell name={c.pocName} kind={c.pocKind} />}
+                  </td>
+                  <td className="ha-td">
+                    <DualContact parts={c.emailParts} link="mailto:" cls="ha-mail" />
+                  </td>
+                  <td className="ha-td" style={{ whiteSpace: "nowrap" }}>
+                    {c.phone && !locked ? (
+                      <div className="pvm-cell">
+                        <PhoneVerifyButton verified={!!callForPhone(phoneVerify[j.id], c.phone, { own: true })} onClick={openPhoneModal} />
+                        <div className="pvm-val"><DualContact parts={c.phoneParts} link="tel:" cls="ha-tel" /></div>
+                        {verifyBadge}
+                        {flagTag}
+                        <ApolloPhoneChip job={j} contact={c} />
+                      </div>
+                    ) : (
+                      <>
+                        <DualContact parts={c.phoneParts} link="tel:" cls="ha-tel" />
+                        <ApolloPhoneChip job={j} contact={c} />
+                      </>
+                    )}
+                  </td>
                   <td className="ha-td ha-td-pin">
                     <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4 }}>
                       {locked ? (
@@ -851,9 +925,7 @@ export default function JobsTable({
                   <td className="ha-td ajm-action">
                     <AssignCell assignedTo={assignedTo} myEmail={myEmail} isAdmin={isAdmin} onOpen={() => setAssignModalJob(j)}
                       onRelease={isAdmin && assignedTo ? () => releaseJob(j, assignedTo.name) : undefined} />
-                    {releaseError && releaseError.jobId === j.id && (
-                      <small style={{ display: "block", marginTop: 3, color: "#B91C1C", fontSize: 11, whiteSpace: "normal" }}>{releaseError.text}</small>
-                    )}
+                    {releaseErrorEl}
                   </td>
                   </>)}
                 </tr>

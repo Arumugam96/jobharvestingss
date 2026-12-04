@@ -135,6 +135,24 @@ const ThemeStyles = () => (
     .ha-th.ha-th-pinl{z-index:2;}
     .ha-td-pinl{z-index:1;background:#FCFDFF;box-shadow:10px 0 12px -12px rgba(15,23,42,.35);}
     .ha-row:hover .ha-td-pinl{background:#F1F5FE;}
+    /* My Workspace compact table: tighter cells, two text lines per row. */
+    .ha-table-ws{font-size:13px;}
+    .ha-table-ws .ha-th{padding:10px 10px;font-size:11px;}
+    .ha-table-ws .ha-td{padding:8px 10px;overflow:hidden;}
+    .ha-ws-sub{display:block;margin-top:2px;font-size:12px;color:${C.textSoft};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+    .ha-ws-line{display:flex;align-items:center;gap:6px;min-width:0;}
+    .ha-ws-ellip{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;}
+    /* Row actions "⋯" button + its portalled menu (RowActionsMenu). */
+    .ha-rowmenu-btn{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;padding:0;border-radius:8px;border:1px solid #E2E8F0;background:#fff;color:#475569;cursor:pointer;transition:.15s;}
+    .ha-rowmenu-btn:hover,.ha-rowmenu-btn.is-open{border-color:#93C5FD;background:#EFF6FF;color:${C.primary};}
+    .ha-rowmenu-btn:focus-visible{outline:2px solid ${C.primary};outline-offset:2px;}
+    .ha-rowmenu{position:fixed;z-index:1000;box-sizing:border-box;padding:4px;background:#fff;border:1px solid #E2E8F0;border-radius:10px;box-shadow:0 10px 28px rgba(15,23,42,.14);}
+    .ha-rowmenu-item{display:flex;align-items:center;gap:9px;width:100%;box-sizing:border-box;padding:8px 10px;border:0;border-radius:6px;background:transparent;font:inherit;font-size:13px;color:${C.text};text-align:left;text-decoration:none;cursor:pointer;}
+    .ha-rowmenu-item svg{flex:none;color:#475569;}
+    .ha-rowmenu-item:hover,.ha-rowmenu-item:focus-visible{background:#F1F5F9;outline:none;}
+    .ha-rowmenu-item.is-danger,.ha-rowmenu-item.is-danger svg{color:#B91C1C;}
+    .ha-rowmenu-item.is-danger:hover,.ha-rowmenu-item.is-danger:focus-visible{background:#FEF2F2;}
+    .ha-rowmenu-sep{height:1px;background:#E2E8F0;margin:4px 6px;}
     .ha-cbtn{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:8px;border:1px solid;transition:.15s;text-decoration:none;}
     .ha-cbtn-on{border-color:${C.primary};color:${C.primary};background:rgba(255,255,255,.85);cursor:pointer;}
     .ha-cbtn-on:hover{background:${C.primary};color:#fff;}

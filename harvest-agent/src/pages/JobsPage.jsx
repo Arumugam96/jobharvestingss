@@ -495,7 +495,7 @@ export default function JobsPage({ onNavigate, onBack, onView, pageSizeSel, onPa
           facets={facets}
           onParamsChange={handleParamsChange}
           serverExtraParams={serverExtraParams}
-          minWidth={library ? 1300 : 1410}
+          minWidth={library ? 1158 : 1410}
           workspace={library}
           onDataChanged={refresh}
           pageSize={Number(pageSizeSel)}
