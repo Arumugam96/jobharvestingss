@@ -1,18 +1,29 @@
 """
-LinkedIn Vendor-Opportunity Lead Agent: turns LinkedIn posts into vendor leads
-for SightSpectrum, an IT staffing / recruitment vendor.
+LinkedIn Feed Prospect Agent: turns LinkedIn posts into PROSPECT COMPANIES for
+SightSpectrum, an IT staffing / recruitment vendor — direct clients and GCCs
+(never staffing firms) that could partner with us because they have a high or
+immediate hiring need.
 
-What this agent looks for
-─────────────────────────
-Posts where a company (or a prime vendor) is looking for EXTERNAL staffing /
-recruitment / IT-services vendors:
-  • vendor_registration: vendor empanelment, registration or partner onboarding
-    ("we are empanelling recruitment agencies", "vendors may register here").
-  • vendor_requirement: a contract / C2C / C2H / third-party requirement shared
-    for vendors or partners to supply candidates.
-Companies hiring employees directly, staffing firms advertising their own bench
-or hotlists, job seekers, commentary and ads for unrelated products are dropped
-(the reason is recorded in feed_diag.json).
+What this agent keeps
+─────────────────────
+Posts by (or about) the hiring company itself — a direct client or a GCC (global
+capability / captive centre); the LLM decides keep vs drop and labels which:
+  • urgent_direct_hiring: the company is hiring IT people with a high or
+    immediate need — urgent / immediate joiners, many positions, bulk or
+    drive hiring, a new team or centre being built.
+  • vendor_registration: the company is empanelling / onboarding staffing or
+    recruitment vendors or partners.
+  • vendor_requirement: the company shares a contract / C2C / C2H / third-party
+    requirement for vendors or partners to fill.
+The two vendor asks are kept only with LINKEDIN_FEED_KEEP_VENDOR_ASKS=true (default
+off: IT hiring posts only; vendor asks are recorded as "dropped_vendor_ask").
+Dropped (reason recorded in feed_diag.json): staffing / recruitment /
+consulting firms in ANY form (a prime vendor passing on a client's requirement,
+a bench or hotlist), routine low-urgency hiring, job seekers, commentary and ads.
+A company is also dropped after enrichment when its industry turns out to be
+staffing & recruiting. Dropped posts are never written to the database (only to
+feed_diag.json); a lead dropped after enrichment is removed by the route's final
+replace_run_jobs reconcile.
 
 Where it reads posts (the `mode` argument)
 ──────────────────────────────────────────
@@ -36,7 +47,8 @@ How it reads a page (mirrors what a person or a browsing assistant does)
   • If no post element matches at all, splits the page's text on the "Feed post"
     headings so a LinkedIn layout change can't silently yield 0 posts.
 
-Pipeline: keyword pre-filter → LLM classify → LLM extract → validate + score.
+Pipeline: keyword pre-filter → LLM classify → LLM extract → staffing-firm check →
+validate + score → company details → staffing-industry check.
 A failed LLM call is retried; the run stops only after several consecutive
 failures (one malformed reply no longer ends the run).
 
@@ -130,15 +142,20 @@ _LLM_FAILURE_STREAK_ABORT = 3
 # Categories the classifier may assign. Only the keeper categories become leads;
 # the rest name why a post was dropped, for the audit trail.
 _FEED_CATEGORIES = (
-    "vendor_registration", "vendor_requirement",
-    "direct_hiring", "vendor_marketing", "job_seeker", "hiring_trends",
-    "ad_promo", "company_promo", "repost_no_info", "non_staffing_vendor",
-    "irrelevant", "other",
+    "urgent_direct_hiring", "vendor_registration", "vendor_requirement",
+    "direct_hiring", "staffing_firm_post", "vendor_marketing", "job_seeker",
+    "hiring_trends", "ad_promo", "company_promo", "repost_no_info",
+    "non_staffing_vendor", "irrelevant", "other",
 )
-_KEEPER_CATEGORIES = ("vendor_registration", "vendor_requirement")
+_KEEPER_CATEGORIES = ("urgent_direct_hiring", "vendor_registration", "vendor_requirement")
+_VENDOR_ASK_CATEGORIES = ("vendor_registration", "vendor_requirement")
+_URGENCY_LEVELS = ("high", "normal", "none")
 
 # requester_type (LLM) → scraped_jobs.hiring_entity (existing vocabulary).
-_HIRING_ENTITY_MAP = {"end_client": "Direct Client", "staffing_firm": "Staffing Firm"}
+_HIRING_ENTITY_MAP = {
+    "end_client": "Direct Client", "gcc": "GCC", "staffing_firm": "Staffing Firm",
+}
+_REQUESTER_TYPES = tuple(_HIRING_ENTITY_MAP)
 
 
 def _term_re(terms: set[str] | tuple[str, ...]) -> re.Pattern[str]:
@@ -177,6 +194,22 @@ _VENDOR_WEAK_TERMS = (
 )
 _VENDOR_STRONG_RE = _term_re(_VENDOR_STRONG_TERMS)
 _VENDOR_WEAK_RE = _term_re(_VENDOR_WEAK_TERMS)
+
+# High / immediate hiring-need phrases: a candidate together with an IT term (a
+# company urgently hiring IT people directly is a staffing prospect).
+_URGENCY_TERMS = (
+    "urgent", "urgently", "urgent hiring", "urgent requirement", "immediate",
+    "immediately", "immediate joiner", "immediate joiners", "immediate joining",
+    "joining immediately", "early joiners", "asap", "notice period", "serving notice",
+    "multiple openings", "multiple positions", "multiple roles", "bulk hiring",
+    "mass hiring", "hiring drive", "walk-in", "walk in drive", "hiring spree",
+    "openings", "positions open", "positions", "vacancies", "we are hiring",
+    "we're hiring", "hiring now", "actively hiring", "scaling our team",
+    "scaling the team", "expanding our team", "growing our team", "building a team",
+    "building our team", "new team", "new office", "new centre", "new center",
+    "ramp up", "ramp-up", "headcount",
+)
+_URGENCY_RE = _term_re(_URGENCY_TERMS)
 
 # IT / technology terminology, flattened from the hiring-domain keyword map plus
 # generic role words. Word-boundary matched (see _term_re).
@@ -294,10 +327,10 @@ def _build_description_html(
 
 @dataclass
 class FeedLead:
-    """One validated vendor-opportunity lead extracted from a LinkedIn post."""
+    """One validated prospect-company lead extracted from a LinkedIn post."""
     # ── Opportunity ───────────────────────────────────────────────────────────
     job_title:        str = ""             # roles needed, or a generic opportunity label
-    company:          str = ""             # company that needs vendors / candidates
+    company:          str = ""             # the hiring company (never a staffing firm)
     location:         str = ""
     salary:           str = ""             # rate / budget, only if stated
     employment_type:  str = ""             # engagement model: C2C, C2H, Contract, Empanelment…
@@ -307,8 +340,10 @@ class FeedLead:
     description_html: str = ""             # sanitized rich HTML (summary + details + original post)
     posted_date:      str = ""             # YYYY-MM-DD (resolved in Python) or ""
     domain:           str = "IT"           # IT sub-domain (display only)
-    opportunity_type: str = ""             # vendor_registration | vendor_requirement
-    requester_type:   str = "unknown"      # end_client | staffing_firm | unknown
+    opportunity_type: str = ""             # urgent_direct_hiring | vendor_registration | vendor_requirement
+    requester_type:   str = "unknown"      # end_client | gcc | staffing_firm | unknown
+    hiring_urgency:   str = ""             # high | normal | none (classifier)
+    urgency_evidence: str = ""             # the post's own words showing the need
     how_to_engage:    str = ""
     registration_link: str = ""            # only if verbatim in the post / its links
     # ── Poster info ───────────────────────────────────────────────────────────
@@ -451,7 +486,8 @@ def _resolve_feed_posted_date(raw: dict, text: str, harvest_date: datetime) -> s
 
 def _is_candidate(text: str) -> bool:
     """Cheap first-stage gate: keep a post if it uses a strong vendor phrase, or a
-    weaker one (contract, requirement, share profiles…) together with an IT term.
+    weaker vendor phrase (contract, requirement, share profiles…) or a hiring-urgency
+    phrase (urgent, immediate joiners, multiple openings…) together with an IT term.
     Broad recall: this only removes obviously-irrelevant posts to cut LLM cost;
     the LLM makes the actual keep/drop decision."""
     raw = text or ""
@@ -459,7 +495,9 @@ def _is_candidate(text: str) -> bool:
         return False
     if _VENDOR_STRONG_RE.search(raw):
         return True
-    return bool(_VENDOR_WEAK_RE.search(raw) and _IT_TERM_RE.search(raw))
+    return bool(
+        (_VENDOR_WEAK_RE.search(raw) or _URGENCY_RE.search(raw)) and _IT_TERM_RE.search(raw)
+    )
 
 
 def _search_url(query: str, date_posted: str = "") -> str:
@@ -808,7 +846,7 @@ _SCROLL_JS = r"""() => {
 
 class LinkedInFeedAgent:
     """
-    Harvests vendor-opportunity leads from LinkedIn (Home Feed and/or post search).
+    Harvests prospect-company leads from LinkedIn (Home Feed and/or post search).
 
     One instance per run. Owns an LLMService whose token usage + per-call audit
     log the caller persists to llm_calls.
@@ -837,6 +875,7 @@ class LinkedInFeedAgent:
         self._empty_dom_rounds = int(s.linkedin_feed_empty_dom_stop_rounds)
         self._llm_max_calls    = int(s.linkedin_feed_llm_max_calls)
         self._min_confidence   = float(s.linkedin_feed_min_confidence)
+        self._keep_vendor_asks = bool(getattr(s, "linkedin_feed_keep_vendor_asks", False))
         self._search_queries   = list(s.linkedin_feed_search_query_list)
         self._search_date      = str(s.linkedin_feed_search_date_posted or "").strip()
         self._search_scrolls   = int(s.linkedin_feed_search_max_scrolls)
@@ -887,7 +926,7 @@ class LinkedInFeedAgent:
         mode: str | None = None,
     ) -> list[FeedLead]:
         """Read posts from the Home Feed and/or post search (`mode`), then return
-        validated vendor-opportunity leads. Raises FeedAuthError when the session is
+        validated prospect-company leads. Raises FeedAuthError when the session is
         not authenticated, ValueError for an unknown mode."""
         mode = mode or self.default_mode()
         if mode not in MODES:
@@ -1003,6 +1042,11 @@ class LinkedInFeedAgent:
                     "linkedin_feed_company_enrichment_failed",
                     error_type=type(exc).__name__, error=str(exc)[:300], exc_info=True,
                 )
+
+        # ── Phase 3b: drop companies the enrichment revealed as staffing firms ──
+        # (LinkedIn About page / Apollo industry "Staffing and Recruiting"). The
+        # route's final reconcile removes their incrementally-saved rows too.
+        leads = self._drop_staffing_companies(leads)
 
         logger.info(
             "linkedin_feed_harvest_completed",
@@ -1438,7 +1482,7 @@ class LinkedInFeedAgent:
         on_status: StatusCallback | None = None,
         on_batch: BatchCallback | None = None,
     ) -> list[FeedLead]:
-        """Turn collected posts into vendor leads via filter -> LLM classify -> LLM extract.
+        """Turn collected posts into prospect leads via filter -> LLM classify -> LLM extract.
 
         A cheap keyword filter runs first, so only candidate posts cost LLM calls.
         A post whose LLM call still fails after a retry is skipped (stage
@@ -1511,7 +1555,9 @@ class LinkedInFeedAgent:
                 cat = str(classification.get("category") or "unknown")
                 rec.update(
                     category=cat,
-                    is_vendor_opportunity=classification.get("is_vendor_opportunity"),
+                    is_prospect=classification.get("is_prospect"),
+                    is_staffing_firm=classification.get("is_staffing_firm"),
+                    hiring_urgency=classification.get("hiring_urgency"),
                     it_relevance=classification.get("it_relevance"),
                     confidence=classification.get("confidence"),
                     reason=classification.get("reason"),
@@ -1521,14 +1567,20 @@ class LinkedInFeedAgent:
                 logger.info(
                     "linkedin_feed_post_classified", idx=idx, urn=rec["urn"][:40],
                     category=cat, keeper=keeper,
-                    is_vendor_opportunity=classification.get("is_vendor_opportunity"),
+                    is_prospect=classification.get("is_prospect"),
+                    is_staffing_firm=classification.get("is_staffing_firm"),
+                    hiring_urgency=classification.get("hiring_urgency"),
                     it_relevance=classification.get("it_relevance"),
                     confidence=classification.get("confidence"),
                     reason=str(classification.get("reason") or "")[:200],
                     empty_reply=not classification,
                 )
                 if not keeper:
-                    rec["stage"] = "classified_not_vendor_opportunity"
+                    rec["stage"] = (
+                        "dropped_vendor_ask"
+                        if self._is_vendor_ask_off(classification)
+                        else "classified_not_prospect"
+                    )
                     diag.append(rec)
                     continue
                 classified_yes += 1
@@ -1540,6 +1592,15 @@ class LinkedInFeedAgent:
                     break
 
                 extracted = await self._call_llm(lambda t=text, r=raw: self._extract(t, r))
+                staffing_why = self._staffing_reason(extracted)
+                if staffing_why:
+                    rec["stage"] = "dropped_staffing_firm"
+                    rec["staffing_signal"] = staffing_why
+                    diag.append(rec)
+                    logger.info("linkedin_feed_post_dropped_staffing", idx=idx,
+                                urn=rec["urn"][:40], signal=staffing_why,
+                                company=str(extracted.get("hiring_company") or "")[:80])
+                    continue
                 lead = self._finalize(raw, text, classification, extracted)
                 if lead is None:
                     rec["stage"] = "dropped_empty_extraction"
@@ -1593,7 +1654,7 @@ class LinkedInFeedAgent:
         logger.info(
             "linkedin_feed_processing_done",
             posts=len(raw_posts), candidates=candidates,
-            classified_vendor_opportunity=classified_yes, leads=len(leads),
+            classified_prospect=classified_yes, leads=len(leads),
             categories=cat_counts, stop_reason=stop_reason or None,
         )
         self._write_diag(
@@ -1626,7 +1687,7 @@ class LinkedInFeedAgent:
                             "posts_collected":               posts,
                             "posts_by_source":               source_counts or {},
                             "candidates":                    candidates,
-                            "classified_vendor_opportunity": classified_yes,
+                            "classified_prospect":           classified_yes,
                             "leads":                         leads,
                             "category_counts":               cat_counts,
                             "stop_reason":                   stop_reason or None,
@@ -1659,26 +1720,53 @@ class LinkedInFeedAgent:
         try:
             await on_batch(list(pending))
             if on_status:
-                await on_status(f"Extracting vendor leads… {total} saved")
+                await on_status(f"Extracting prospect companies… {total} saved")
         except Exception as exc:
             logger.warning(
                 "linkedin_feed_batch_flush_failed", batch=len(pending),
                 error_type=type(exc).__name__, error=str(exc), exc_info=True,
             )
 
+    @staticmethod
+    def _staffing_reason(extracted: dict) -> str:
+        """Why the extracted hiring company is a staffing / recruitment firm ("" when
+        it isn't): the extraction LLM's requester_type, or the shared name-based
+        master lists for the hiring company or the poster's stated company."""
+        from app.services.company_location_contact_service import is_staffing_company
+
+        if str(extracted.get("requester_type") or "").strip().lower() == "staffing_firm":
+            return "llm_requester_type"
+        for key in ("hiring_company", "recruiter_company"):
+            name = str(extracted.get(key) or "").strip()
+            if name and is_staffing_company({"company": name}):
+                return f"name_match:{key}"
+        return ""
+
+    def _is_vendor_ask_off(self, c: dict) -> bool:
+        """A vendor ask (empanelment / vendor requirement) while LINKEDIN_FEED_KEEP_VENDOR_ASKS
+        is off — dropped, and recorded as such in feed_diag.json."""
+        return not self._keep_vendor_asks and c.get("category") in _VENDOR_ASK_CATEGORIES
+
     def _is_keeper(self, c: dict) -> bool:
-        """Accept only a genuine vendor opportunity above the confidence gate. A
-        vendor requirement must be for IT roles; a vendor registration only has to
-        be for staffing / recruitment vendors (the classifier checks that)."""
+        """Accept only a prospect company above the confidence gate: never a staffing
+        firm; urgent direct hiring must show a HIGH need and be for IT roles; a vendor
+        requirement must be for IT roles; a vendor registration only has to be for
+        staffing / recruitment vendors (the classifier checks that). Vendor asks are
+        kept only when LINKEDIN_FEED_KEEP_VENDOR_ASKS is on."""
         try:
             conf = float(c.get("confidence", 0.0) or 0.0)
         except (TypeError, ValueError):
             conf = 0.0
         cat = c.get("category")
+        urgency = str(c.get("hiring_urgency") or "").strip().lower()
+        if self._is_vendor_ask_off(c):
+            return False
         return bool(
-            c.get("is_vendor_opportunity")
+            c.get("is_prospect")
+            and not c.get("is_staffing_firm")
             and cat in _KEEPER_CATEGORIES
             and (c.get("it_relevance") or cat == "vendor_registration")
+            and (cat in _VENDOR_ASK_CATEGORIES or urgency == "high")
             and conf >= self._min_confidence
         )
 
@@ -1697,44 +1785,88 @@ class LinkedInFeedAgent:
     # ── Stage 2: classification ─────────────────────────────────────────────────
 
     async def _classify(self, text: str, raw: dict) -> dict:
-        """Ask the LLM whether a post is a vendor opportunity for an IT staffing
-        vendor (one LLM call). Returns the classifier dict (is_vendor_opportunity,
-        it_relevance, category, confidence, reason) or {} on an empty reply."""
+        """Ask the LLM whether a post shows a PROSPECT company for an IT staffing
+        vendor (one LLM call). Returns the classifier dict (is_prospect,
+        is_staffing_firm, hiring_urgency, it_relevance, category, confidence, reason)
+        or {} on an empty reply."""
         content = (
             f"{self._post_context(raw)}\n"
             f"---POST TEXT---\n{text[:_POST_TEXT_MAX_CHARS]}"
         )
+        if self._keep_vendor_asks:
+            prospect_rule = (
+                '"is_prospect": bool (true ONLY if the company that needs the people is a '
+                "DIRECT EMPLOYER (not a staffing firm) AND either has a high hiring need or "
+                "openly asks for staffing vendors / partners — so an IT staffing company could "
+                "partner with it), "
+            )
+            target = (
+                "companies with a high or immediate IT hiring need, or companies asking for "
+                "staffing vendors"
+            )
+        else:
+            prospect_rule = (
+                '"is_prospect": bool (true ONLY if a DIRECT EMPLOYER (not a staffing firm) is '
+                "itself hiring IT people with a HIGH or immediate need. A post asking for "
+                "vendors, agencies or partners, or sharing a C2C / C2H requirement, is NOT a "
+                "prospect — label it vendor_registration / vendor_requirement and set false), "
+            )
+            target = (
+                "companies that are themselves hiring IT people with a high or immediate "
+                "need. Staffing-partnership posts (vendor empanelment, C2C / C2H "
+                "requirements, 'looking for staffing partners') are NOT what we want"
+            )
         schema = (
-            '{"is_vendor_opportunity": bool (true ONLY if the poster is seeking EXTERNAL '
-            "staffing / recruitment / IT-services vendors or partners: vendor registration "
-            "or empanelment, partner onboarding, or a contract / C2C / C2H / third-party "
-            "requirement explicitly open to vendors, agencies or partners, so an IT staffing "
-            "company could supply candidates or services. FALSE for a company hiring "
-            "employees directly from candidates, a staffing firm advertising its own "
-            "bench / hotlist / services, job seekers, commentary, and requests for suppliers "
-            'of goods or non-staffing services), '
+            '{"is_staffing_firm": bool (true if the poster or the company posting is a '
+            "staffing / recruitment / manpower / placement agency, an IT consultancy that "
+            "supplies contractors, or a prime vendor / implementation partner passing on "
+            "its CLIENT's requirement. Tells: the poster headline names a staffing, "
+            "recruitment, manpower, consulting or 'solutions' firm, or a role like IT "
+            "recruiter / bench sales / US IT recruiter at an agency; the post says 'for our "
+            "client', 'for one of our clients', 'end client', 'implementation partner', "
+            "'prime vendor', C2C, W2, bench or hotlist. Judge from the headline and the post), "
+            '"hiring_urgency": "high" | "normal" | "none" (high = an immediate or large '
+            "need stated in the post: urgent, immediate joiners, ASAP, many positions or "
+            "roles at once, bulk / drive hiring, a new team, office or centre being built, "
+            "a deadline to fill; normal = routine single opening; none = not hiring), "
+            f"{prospect_rule}"
             '"it_relevance": bool (true if the roles or services are IT / software / '
             "technology: developers, data, cloud/DevOps, QA, SAP/Salesforce/ServiceNow, "
             "cybersecurity, IT support, etc.), "
-            f'"category": one of {list(_FEED_CATEGORIES)} (vendor_registration = inviting '
-            "staffing/recruitment vendors to register, empanel or partner; "
-            "vendor_requirement = a specific requirement shared for vendors/partners to "
-            "fill; direct_hiring = hiring candidates directly, no vendors; "
-            "vendor_marketing = a staffing firm promoting its own consultants or services; "
-            "non_staffing_vendor = seeking suppliers of goods or non-staffing services; "
-            "ad_promo = an ad for a product, course or event; others as named), "
-            '"confidence": number between 0 and 1 (your confidence in is_vendor_opportunity), '
+            f'"category": one of {list(_FEED_CATEGORIES)} (urgent_direct_hiring = a direct '
+            "employer hiring with a HIGH need; direct_hiring = a direct employer with a "
+            "routine need; vendor_registration = a direct employer inviting staffing / "
+            "recruitment vendors to register, empanel or partner; vendor_requirement = a "
+            "direct employer sharing a requirement for vendors / partners to fill; "
+            "staffing_firm_post = any post by a staffing firm or prime vendor (its client's "
+            "requirement, its own openings); vendor_marketing = a staffing firm promoting "
+            "its bench / hotlist / services; non_staffing_vendor = seeking suppliers of "
+            "goods or non-staffing services; ad_promo = an ad for a product, course or "
+            "event; others as named), "
+            '"confidence": number between 0 and 1 (your confidence in is_prospect), '
             '"reason": str (one short sentence)}'
         )
         system = (
             "You screen LinkedIn posts for SightSpectrum, an IT staffing and recruitment "
-            "vendor looking for companies that need staffing vendors. Decide from the "
-            "SEMANTIC MEANING of the whole post, not keyword presence. 'We are empanelling "
-            "recruitment agencies for our IT hiring, register here' and 'Need Java "
-            "developers on C2C, vendors share profiles to x@y.com' ARE vendor opportunities. "
-            "'We are hiring Java developers, apply here' is direct_hiring. 'Our bench: 5 "
-            "Java consultants available for C2C' is vendor_marketing. A promoted post can "
-            "still be a vendor opportunity. Return only the schema fields, no commentary."
+            f"vendor looking for DIRECT-EMPLOYER companies it can partner with: {target}. "
+            "A direct employer is either a DIRECT CLIENT (a product, enterprise or "
+            "services company hiring for itself) or a GCC (a global capability / captive "
+            "centre: a multinational's own India technology or development centre). "
+            "Staffing firms are competitors, never prospects — even when they write "
+            "'urgent hiring' or 'immediate joiners' for a client, or post about staffing "
+            "partnerships. Decide from the SEMANTIC "
+            "MEANING of the whole post and the poster's headline, not keyword presence. "
+            "Examples: 'Acme is hiring 15 Java developers, immediate joiners' posted by "
+            "Acme's own TA team -> urgent_direct_hiring. 'We are opening our Hyderabad "
+            "engineering centre and hiring 50 engineers' -> urgent_direct_hiring. 'Hiring "
+            "10 Java developers for one of our clients in Pune, immediate joiners' by a "
+            "recruiter at a staffing company -> staffing_firm_post. 'We are empanelling "
+            "recruitment agencies for our IT hiring' -> vendor_registration. 'Looking for "
+            "staffing partners to work with us on C2C requirements' by a staffing company "
+            "-> vendor_marketing. 'We have one opening for a Java developer, apply here' -> "
+            "direct_hiring. 'Our bench: 5 Java consultants available' -> vendor_marketing. "
+            "A promoted post can still be a prospect. Return only the schema fields, no "
+            "commentary."
         )
         self._llm_calls_made += 1
         result = await self._get_llm_service().extract_json(
@@ -1749,7 +1881,7 @@ class LinkedInFeedAgent:
 
     async def _extract(self, text: str, raw: dict) -> dict:
         """Ask the LLM to extract the opportunity and poster fields from a confirmed
-        vendor-opportunity post (one LLM call).
+        prospect post (one LLM call).
 
         The posting date is resolved in Python first and passed in (stored back as
         "_resolved_date"); the prompt forbids invented companies/emails/phones/links.
@@ -1761,8 +1893,8 @@ class LinkedInFeedAgent:
         resolved_date = _resolve_feed_posted_date(raw, text, self._harvest_started_at)
 
         schema = (
-            '{"hiring_company": str (the company that needs vendors or candidates: the end '
-            "client if named, else the poster's company; empty if not stated — do NOT guess), "
+            '{"hiring_company": str (the company that needs the people: the end client if '
+            "named, else the poster's company; empty if not stated — do NOT guess), "
             '"hiring_company_linkedin_url": str or null (the LinkedIn company page of '
             "hiring_company, copied EXACTLY from the LINKEDIN COMPANY PAGES list; null if "
             "none of them is that company), "
@@ -1773,10 +1905,16 @@ class LinkedInFeedAgent:
             '"company_headquarters": str or null (hiring_company\'s headquarters as "city, '
             "state, country\" ONLY if the post states where the company is headquartered "
             "or based — NOT the job/work location), "
-            '"requester_type": "end_client" | "staffing_firm" | "unknown" (end_client = the '
-            "company itself needs the people/services; staffing_firm = a staffing firm or "
-            "prime vendor passing on its client's requirement), "
-            '"opportunity_type": "vendor_registration" | "vendor_requirement", '
+            '"requester_type": "end_client" | "gcc" | "staffing_firm" | "unknown" (end_client '
+            "= the company itself needs the people/services; gcc = the hiring company is a "
+            "global capability / captive centre — a multinational's own India technology, "
+            "development or innovation centre (e.g. 'X India GCC', 'our Hyderabad "
+            "technology centre'); staffing_firm = a staffing / recruitment / consulting firm "
+            "or prime vendor passing on its client's requirement), "
+            '"opportunity_type": "urgent_direct_hiring" | "vendor_registration" | '
+            '"vendor_requirement", '
+            '"urgency_evidence": str (words copied from the post that show a high or '
+            'immediate need, e.g. "immediate joiners", "20 openings"; empty if none), '
             '"engagement_model": str (e.g. C2C, C2H, Contract, Third-party payroll, Vendor '
             "empanelment, Staff augmentation; empty if not stated), "
             '"roles": list[str] (roles / positions needed, as written; empty list if none), '
@@ -1785,10 +1923,10 @@ class LinkedInFeedAgent:
             '"duration": str (contract duration; empty if not stated), '
             '"rate_or_budget": str (empty if not disclosed), '
             '"skills": list[str] (technologies/skills explicitly named; empty list if none), '
-            '"requirement_summary": str (1-2 sentences: what they need from vendors, using '
-            "only facts in the post), "
-            '"how_to_engage": str (how vendors should respond, as stated, e.g. "share '
-            'profiles to …", "fill the registration form"; empty if not stated), '
+            '"requirement_summary": str (1-2 sentences: what the company needs and how '
+            "urgently, using only facts in the post), "
+            '"how_to_engage": str (how to respond, as stated, e.g. "share profiles to …", '
+            '"fill the registration form", "apply via link"; empty if not stated), '
             '"registration_link": str or null (a URL copied EXACTLY from the post text or the '
             "LINKS list; null if none), "
             '"deadline": str (empty if not stated), '
@@ -1810,7 +1948,7 @@ class LinkedInFeedAgent:
         )
         system = (
             "You extract structured data from a single LinkedIn post in which a company "
-            "is looking for staffing / recruitment vendors. Extract ONLY what is "
+            "has an IT hiring need or is looking for staffing vendors. Extract ONLY what is "
             "explicitly present. NEVER fabricate, infer, or construct a company, email, "
             "phone, link, location, rate, or requirement that is not literally in the "
             "text (e.g. do not build an email from a name and company). If a field is not "
@@ -1865,19 +2003,35 @@ class LinkedInFeedAgent:
 
         category = str(classification.get("category") or "")
         opportunity = _s("opportunity_type")
-        if opportunity not in _KEEPER_CATEGORIES:
+        if not self._keep_vendor_asks:  # IT-hiring-only mode: the classifier kept it as such
+            opportunity = "urgent_direct_hiring"
+        elif opportunity not in _KEEPER_CATEGORIES:
             opportunity = category if category in _KEEPER_CATEGORIES else "vendor_requirement"
         requester = _s("requester_type").lower()
-        if requester not in ("end_client", "staffing_firm"):
+        if requester not in _REQUESTER_TYPES:
             requester = "unknown"
+        # The classifier already judged the poster a direct employer (not a staffing
+        # firm) when it kept the post as a prospect.
+        if (requester == "unknown" and classification.get("is_prospect")
+                and not classification.get("is_staffing_firm")):
+            requester = "end_client"
 
         roles = _list("roles", 10)
         if roles:
             job_title = ", ".join(roles[:3])[:250]
         elif opportunity == "vendor_registration":
             job_title = "Vendor empanelment / registration"
+        elif opportunity == "urgent_direct_hiring":
+            job_title = "Urgent IT hiring"
         else:
             job_title = "Contract staffing requirement"
+
+        urgency = str(classification.get("hiring_urgency") or "").strip().lower()
+        urgency = urgency if urgency in _URGENCY_LEVELS else ""
+        # Evidence is kept only when it is literally in the post (no paraphrase).
+        evidence = _s("urgency_evidence")[:300]
+        if evidence and evidence.lower() not in (text or "").lower():
+            evidence = ""
 
         # Poster identity: prefer the DOM-scraped author over the LLM's echo.
         author_name = _clean(raw.get("author_name", "")) or _s("recruiter_name")
@@ -1909,6 +2063,7 @@ class LinkedInFeedAgent:
         posted = extracted.get("_resolved_date") or _s("posted")
 
         details = [
+            ("Hiring need", evidence),
             ("Engagement", engagement),
             ("Roles", ", ".join(roles)),
             ("Positions", _s("positions_count")),
@@ -1951,6 +2106,8 @@ class LinkedInFeedAgent:
             domain=domain,
             opportunity_type=opportunity,
             requester_type=requester,
+            hiring_urgency=urgency,
+            urgency_evidence=evidence,
             how_to_engage=how_to_engage,
             registration_link=registration_link,
             recruiter_name=author_name,
@@ -1976,6 +2133,7 @@ class LinkedInFeedAgent:
         logger.info(
             "linkedin_feed_lead",
             title=lead.job_title, company=lead.company, type=lead.opportunity_type,
+            urgency=lead.hiring_urgency, requester=lead.requester_type,
             poster=lead.recruiter_name, has_email=bool(lead.recruiter_email),
             has_phone=bool(lead.recruiter_phone), has_link=bool(lead.registration_link),
             confidence=lead.lead_confidence,
@@ -1993,8 +2151,10 @@ class LinkedInFeedAgent:
         llm_conf = max(0.0, min(1.0, llm_conf))
 
         signals = [
-            bool(_VENDOR_STRONG_RE.search(text or "")),            # explicit vendor language
-            bool(lead.company),                                    # who needs the vendors
+            # explicit vendor language, or a stated high / immediate need
+            bool(_VENDOR_STRONG_RE.search(text or "")) or bool(lead.urgency_evidence)
+            or lead.hiring_urgency == "high",
+            bool(lead.company),                                    # who needs the people
             bool(roles) or lead.opportunity_type == "vendor_registration",  # concrete ask
             bool(lead.how_to_engage or lead.registration_link
                  or lead.recruiter_email or lead.recruiter_phone),  # a way to respond
@@ -2171,6 +2331,27 @@ class LinkedInFeedAgent:
                    "apollo": len(apollo_keys), "leads_with_size": filled}
         logger.info("linkedin_feed_company_enrichment_done", **summary)
         return summary
+
+    # ── Stage 5: staffing-industry check ────────────────────────────────────────
+
+    @staticmethod
+    def _drop_staffing_companies(leads: list[FeedLead]) -> list[FeedLead]:
+        """Leads whose hiring company is NOT a staffing / recruitment firm, judged
+        again after company enrichment (industry, plus the name lists)."""
+        from types import SimpleNamespace
+
+        from app.services.company_location_contact_service import is_staffing_company
+
+        kept: list[FeedLead] = []
+        for lead in leads:
+            row = SimpleNamespace(company_industry=lead.company_industry)
+            if is_staffing_company({"company": lead.company}, row):
+                logger.info("linkedin_feed_lead_dropped_staffing_industry",
+                            company=lead.company, industry=lead.company_industry,
+                            url=lead.post_url)
+                continue
+            kept.append(lead)
+        return kept
 
     @staticmethod
     def _permalink(urn: str) -> str:

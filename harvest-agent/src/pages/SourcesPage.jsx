@@ -289,7 +289,8 @@ export default function SourceRunsPage({ harvestRunning, setHarvestRunning }) {
                         <td className="ha-td">
                           <div style={{ fontWeight: 600 }}>{j.job_title}</div>
                           <div style={{ fontSize: 12, color: C.textSoft }}>
-                            {j.job_type === "vendor_registration" ? "Vendor registration" : "Vendor requirement"}
+                            {j.job_type === "urgent_direct_hiring" ? "Urgent IT hiring"
+                              : j.job_type === "vendor_registration" ? "Vendor registration" : "Vendor requirement"}
                             {j.hiring_entity && j.hiring_entity !== "Ambiguous" ? ` · ${j.hiring_entity}` : ""}
                           </div>
                         </td>

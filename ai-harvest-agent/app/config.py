@@ -176,16 +176,28 @@ class Settings(BaseSettings):
     linkedin_feed_empty_dom_stop_rounds: int = 2
     linkedin_feed_llm_max_calls:         int = 300
     linkedin_feed_min_confidence:        float = 0.6    # condifence level of llm to classify
-    # Post search for vendor-opportunity phrases, run after the Home Feed scroll.
-    # The Home Feed is ranked and different every load, so vendor-requirement posts
-    # are rare there; LinkedIn's post search for these phrases finds them directly.
-    # Queries are "|"-separated.
+    # Post search, run after the Home Feed scroll, for posts by DIRECT CLIENTS / GCCs
+    # with a high / immediate IT hiring need. The Home Feed is ranked and different
+    # every load, so such posts are rare there; LinkedIn's post search for these
+    # phrases finds them directly. Queries are "|"-separated. Phrased the way a
+    # company's own TA team / engineering manager writes — vendor words (C2C, C2H,
+    # empanelment, staffing partner) mostly return staffing firms passing on client
+    # requirements. The LLM still decides keep / drop for every post.
     linkedin_feed_search_enabled:            bool = True
     linkedin_feed_search_queries:            str = (
-        "vendor empanelment|vendor registration|looking for vendors|"
-        "C2C requirement|staffing partners|recruitment agencies empanelment|"
-        "contract staffing requirement|implementation partner IT"
+        "hiring software engineers immediate joiners|urgent hiring developers Bangalore|"
+        "urgent hiring developers Hyderabad|urgent hiring developers Chennai|"
+        "urgent hiring developers Pune|multiple openings software engineers|"
+        "scaling our engineering team hiring|growing our tech team hiring|"
+        "new development centre India hiring engineers|GCC India hiring engineers|"
+        "walk-in drive software engineers|hiring data engineers immediate joiners|"
+        "hiring DevOps engineers immediate joiners"
     )
+    # Also keep direct clients' / GCCs' own VENDOR ASKS (empanelling recruitment
+    # agencies, a C2C/C2H requirement for vendors). Off = IT hiring posts only; vendor
+    # asks are still classified and recorded in feed_diag.json as "dropped_vendor_ask".
+    # Staffing-firm posts are dropped either way and never stored.
+    linkedin_feed_keep_vendor_asks:          bool = False
     linkedin_feed_search_date_posted:        str = "past-week"   # past-24h | past-week | past-month | "" (any)
     linkedin_feed_search_max_scrolls:        int = 10
     linkedin_feed_search_max_posts_per_query: int = 20

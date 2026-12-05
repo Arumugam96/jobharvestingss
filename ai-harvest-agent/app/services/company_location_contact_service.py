@@ -366,8 +366,37 @@ async def location_emailed_since(
 # ── Discovery pass ──────────────────────────────────────────────────────────────
 
 def _job_attr(job, name: str) -> str:
-    """A job attribute as a stripped string ("" when missing or None)."""
-    return (getattr(job, name, "") or "").strip()
+    """A job attribute (or dict key) as a stripped string ("" when missing or None)."""
+    value = job.get(name, "") if isinstance(job, dict) else getattr(job, name, "")
+    return (str(value) if value is not None else "").strip()
+
+
+_STAFFING_INDUSTRY_TERMS = (
+    "staffing", "recruit", "employment services", "human resources services",
+)
+
+
+def is_staffing_company(job, company_row=None) -> bool:
+    """True when the hiring company is a staffing / recruitment firm (a competitor,
+    not a prospect). Signals: the job's own hiring_entity, the cached / enriched
+    company industry, and the shared name-based master lists (BusinessFilterService).
+    Used by the LinkedIn Feed agent to drop staffing-firm posts."""
+    from types import SimpleNamespace
+
+    from app.services.business_filter_service import BusinessFilterService
+
+    if _job_attr(job, "hiring_entity") == "Staffing Firm":
+        return True
+    industry = ((getattr(company_row, "company_industry", "") or "") if company_row else "").lower()
+    if any(t in industry for t in _STAFFING_INDUSTRY_TERMS):
+        return True
+    probe = SimpleNamespace(
+        company=_job_attr(job, "company"),
+        hiring_hint=_job_attr(job, "hiring_hint"),
+        job_description="",
+    )
+    _, entity = BusinessFilterService()._infer_hiring_entity(probe, track_ambiguous=False)
+    return entity == "Staffing Firm"
 
 
 async def discover_company_location_contacts(
