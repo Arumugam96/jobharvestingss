@@ -65,8 +65,37 @@ from app.models.harvest_run import ScrapedJobORM
 from app.services import phone_verification_service as pvs
 from app.services.harvest_run_service import HarvestRunService
 from app.services.job_assignment_service import ensure_job_access
+from app.services.outreach_log_service import _parse_day
 
 logger = structlog.get_logger(__name__)
+
+_DAY_PATTERN = r"^(|\d{4}-\d{2}-\d{2})$"
+_DATE_FROM_DESC = "First LOCAL day (YYYY-MM-DD) of the date range, inclusive. Wins over `days`."
+_DATE_TO_DESC = "Last LOCAL day (YYYY-MM-DD) of the date range, inclusive. Wins over `days`."
+_TZ_DESC = ("Caller's JS Date.getTimezoneOffset() (UTC minus local, minutes; IST = -330) so "
+            "date_from/date_to are local days. Clamped to -840..840.")
+
+
+def date_window(days: Any, date_from: Any, date_to: Any,
+                tz_offset_min: Any) -> tuple[datetime | None, datetime | None]:
+    """(since, until) for the Phone logs date filter: `since` inclusive, `until`
+    exclusive, either None for an open end. A `date_from` / `date_to` range (local
+    calendar days, `tz_offset_min` as in JS getTimezoneOffset) wins over the older
+    `days` (last N days; 0 = all time). 422 when the range ends before it starts.
+
+    Direct (non-HTTP) calls pass Query() default objects; those read as unset."""
+    date_from = date_from if isinstance(date_from, str) else ""
+    date_to = date_to if isinstance(date_to, str) else ""
+    tz = tz_offset_min if isinstance(tz_offset_min, int) else 0
+    if date_from or date_to:
+        since = _parse_day(date_from, tz_offset_min=tz)
+        until = _parse_day(date_to, end=True, tz_offset_min=tz)
+        if since is not None and until is not None and since >= until:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                detail="date_to must be on or after date_from.")
+        return since, until
+    days = days if isinstance(days, int) else 0
+    return (datetime.now(timezone.utc) - timedelta(days=days) if days else None), None
 
 router = APIRouter(tags=["Jobs & Leads"])
 
@@ -336,6 +365,9 @@ async def phone_call_logs(
     reminder: str = Query(
         default="", pattern="^(|none|scheduled|delivered|dismissed|called_again|cancelled)$"),
     days: int = Query(default=0, ge=0, le=3650, description="Only calls from the last N days; 0 = all."),
+    date_from: str = Query(default="", pattern=_DAY_PATTERN, description=_DATE_FROM_DESC),
+    date_to: str = Query(default="", pattern=_DAY_PATTERN, description=_DATE_TO_DESC),
+    tz_offset_min: int = Query(default=0, description=_TZ_DESC),
     q: str = Query(default="", max_length=200),
     assignee: str = Query(default="", max_length=36,
                           description="Owner user id (admins only; a business lead is "
@@ -350,13 +382,14 @@ async def phone_call_logs(
     Admins get every call in the tenant (optionally only those owned by `assignee`);
     business leads get only the calls they own (`scope: "own"`) — 403 if they pass another
     user's `assignee`. Filters: `status` (answered/unanswered), `assignment`
-    (assigned/unassigned), `reminder` (a REMINDER_STATES value), `days` (0 = all time) and
-    free-text `q`. Other roles get 403.
+    (assigned/unassigned), `reminder` (a REMINDER_STATES value), the date range
+    (`date_from` / `date_to` local days, or `days`; see date_window) and free-text `q`.
+    Every `summary` tile follows the date range. Other roles get 403.
     """
     owner_id, own_email = logs_owner_scope(current_user, assignee)
-    since = datetime.now(timezone.utc) - timedelta(days=days) if days else None
+    since, until = date_window(days, date_from, date_to, tz_offset_min)
     return await pvs.list_logs(db, status=status_filter, assignment=assignment,
-                               reminder=reminder, q=q, since=since, page=page,
+                               reminder=reminder, q=q, since=since, until=until, page=page,
                                page_size=page_size, owner_id=owner_id, own_email=own_email,
                                viewer=current_user)
 
@@ -369,6 +402,9 @@ async def phone_log_contacts(
     reminder: str = Query(
         default="", pattern="^(|none|scheduled|delivered|dismissed|called_again|cancelled)$"),
     days: int = Query(default=0, ge=0, le=3650),
+    date_from: str = Query(default="", pattern=_DAY_PATTERN, description=_DATE_FROM_DESC),
+    date_to: str = Query(default="", pattern=_DAY_PATTERN, description=_DATE_TO_DESC),
+    tz_offset_min: int = Query(default=0, description=_TZ_DESC),
     q: str = Query(default="", max_length=200),
     assignee: str = Query(default="", max_length=36),
     outcome: str = Query(default="", max_length=40,
@@ -391,9 +427,10 @@ async def phone_log_contacts(
     job_id, job_title, company, contact_name, phone}}`. Expand a row with
     GET /phone-verifications/contact-history."""
     owner_id, own_email = logs_owner_scope(current_user, assignee)
-    since = datetime.now(timezone.utc) - timedelta(days=days) if days else None
+    since, until = date_window(days, date_from, date_to, tz_offset_min)
     return await pvs.list_contacts(
         db, status=status_filter, assignment=assignment, reminder=reminder, q=q, since=since,
+        until=until,
         outcome=(outcome or "").strip().lower(), revisit_due=revisit_due, page=page,
         page_size=page_size, owner_id=owner_id, own_email=own_email,
     )
@@ -467,14 +504,21 @@ async def phone_log_assignees(
 async def phone_inventory_list(
     source: str = Query(default="", pattern="^(|job|company|recruiter)$"),
     q: str = Query(default="", max_length=200),
+    days: int = Query(default=0, ge=0, le=3650),
+    date_from: str = Query(default="", pattern=_DAY_PATTERN, description=_DATE_FROM_DESC),
+    date_to: str = Query(default="", pattern=_DAY_PATTERN, description=_DATE_TO_DESC),
+    tz_offset_min: int = Query(default=0, description=_TZ_DESC),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     current_user: AuthenticatedUser = Depends(require_admin),
     db: AsyncSession = Depends(get_db_session),
 ) -> dict:
-    """The Phone logs "Total phones" drill-down: job poster, company HR and recruiter
-    numbers (see phone_verification_service.phone_inventory), paginated. Admins only."""
-    return await pvs.list_phones(db, source=source, q=q, page=page, page_size=page_size)
+    """The Phone logs "Total contacts" drill-down: job poster, company HR and recruiter
+    numbers (see phone_verification_service.phone_inventory), paginated. The date range
+    keeps numbers added within it — the same scope as the tile. Admins only."""
+    since, until = date_window(days, date_from, date_to, tz_offset_min)
+    return await pvs.list_phones(db, source=source, q=q, page=page, page_size=page_size,
+                                 since=since, until=until)
 
 
 @router.get("/phone-verifications/logs/assigned-jobs",
@@ -483,6 +527,9 @@ async def assigned_jobs_list(
     q: str = Query(default="", max_length=200),
     days: int = Query(default=0, ge=0, le=3650,
                       description="Only jobs assigned in the last N days; 0 = all."),
+    date_from: str = Query(default="", pattern=_DAY_PATTERN, description=_DATE_FROM_DESC),
+    date_to: str = Query(default="", pattern=_DAY_PATTERN, description=_DATE_TO_DESC),
+    tz_offset_min: int = Query(default=0, description=_TZ_DESC),
     assignee: str = Query(default="", max_length=36,
                           description="Only jobs assigned to this user id."),
     page: int = Query(default=1, ge=1),
@@ -491,14 +538,13 @@ async def assigned_jobs_list(
     db: AsyncSession = Depends(get_db_session),
 ) -> dict:
     """The Phone logs "Self-assigned jobs" drill-down: every currently assigned job,
-    called or not, with its call count and latest call. `days` / `assignee` match the
-    tile's Date / Assignee scope (GET /phone-verifications/logs summary.assigned_jobs).
-    Admins only."""
-    days = days if isinstance(days, int) else 0  # direct (non-HTTP) calls get Query()
-    assignee = assignee.strip() if isinstance(assignee, str) else ""
-    since = datetime.now(timezone.utc) - timedelta(days=days) if days else None
+    called or not, with its call count and latest call. The date range and `assignee`
+    match the tile's Date / Assignee scope (GET /phone-verifications/logs
+    summary.assigned_jobs). Admins only."""
+    assignee = assignee.strip() if isinstance(assignee, str) else ""  # direct calls get Query()
+    since, until = date_window(days, date_from, date_to, tz_offset_min)
     return await pvs.list_assigned_jobs(db, q=q, page=page, page_size=page_size,
-                                        owner_id=assignee or None, since=since)
+                                        owner_id=assignee or None, since=since, until=until)
 
 
 @router.get(

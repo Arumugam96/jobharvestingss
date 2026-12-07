@@ -1,30 +1,3 @@
-# Single compose file for every deployment mode (the former
-# ai-harvest-agent/docker-compose.yml has been merged into this one):
-#
-#   Full stack (EC2 / production):   docker compose up -d
-#   Backend-only (local dev):        docker compose up -d api
-#     (depends_on pulls postgres up automatically; the frontend is skipped)
-#
-# Data layout: there is exactly ONE data directory — ./ai-harvest-agent/data.
-# It holds the Chrome profile, harvest_config.json, master lists, logs and
-# results, and is bind-mounted into the api container at /app/data (where the
-# code's anchored paths resolve). Application/job data itself lives in
-# PostgreSQL (named volume "pgdata"), NOT in the data directory.
-#
-# PostgreSQL host binding is env-driven so the same file works locally and on
-# EC2 (see .env.example at the repo root):
-#   POSTGRES_BIND_IP=127.0.0.1 (default) — reachable from the host machine
-#     only (local dev tools, or SSH-tunnelled access on EC2). Never expose
-#     5432 publicly; on EC2 keep the default and use an SSH tunnel.
-#   POSTGRES_HOST_PORT=5432 (default) — host port for the binding above.
-
-# Memory caps & log rotation (sized for the 3.7 GB EC2 instance + 2 GB swap).
-# Without caps a runaway Chromium tab (seen at 1.8 GB) exhausts host RAM and the
-# whole instance freezes (SSH included). With caps, the kernel OOM-kills inside
-# the api container only — normally a Chrome process (highest oom_score) — and
-# the host stays reachable. Override per host via the repo-root .env
-# (API_MEM_LIMIT / API_MEMSWAP_LIMIT / POSTGRES_MEM_LIMIT / FRONTEND_MEM_LIMIT).
-# memswap_limit is RAM + swap combined (must be >= mem_limit).
 x-logging: &default-logging
   driver: json-file
   options:

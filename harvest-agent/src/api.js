@@ -417,7 +417,10 @@ export function getPhoneLogContacts(params = {}) {
 
 /** GET /phone-verifications/logs — logged calls (admins and business leads). Admins see
  * every call in the tenant; a business lead only their own (the backend forces it).
- * params: { status, assignment, reminder, days, q, page, page_size, assignee }
+ * params: { status, assignment, reminder, date_from, date_to, tz_offset_min, q, page,
+ * page_size, assignee } (date_from/date_to: LOCAL "YYYY-MM-DD" days, both inclusive, with
+ * tz_offset_min = new Date().getTimezoneOffset(); every summary tile follows the range;
+ * the older `days` still works when no range is sent).
  * (assignee: a user id — admin only; never send it for a business lead, it 403s).
  * (reminder: none | scheduled | delivered | dismissed | called_again | cancelled).
  * Returns { items: [{..., outcome, details, called_by, owner: {id, name, email}|null,
@@ -473,7 +476,8 @@ export function getPhoneLogAssignees(q = "") {
 }
 
 /** GET /phone-verifications/logs/phones — every phone number held (admins only).
- * params: { source: ""|"job"|"company"|"recruiter", q, page, page_size }.
+ * params: { source: ""|"job"|"company"|"recruiter", q, date_from, date_to, tz_offset_min,
+ * page, page_size } (the date range keeps numbers added within it, like the tile).
  * Returns { items: [{phone, source, name, company, job_title, job_id, recruiter_id, added_at}],
  * total, page, page_size, by_source: {job, company, recruiter} }. */
 export function getPhoneInventory(params = {}) {
@@ -481,7 +485,8 @@ export function getPhoneInventory(params = {}) {
 }
 
 /** GET /phone-verifications/logs/assigned-jobs — every self-assigned job, called or not
- * (admins only). params: { q, page, page_size }. Returns { items: [{job_id, job_title,
+ * (admins only). params: { q, assignee, date_from, date_to, tz_offset_min, page, page_size }
+ * (assigned within the range). Returns { items: [{job_id, job_title,
  * company, source, assigned_to, assigned_at, note, phone, calls, last_call}], total, page, page_size }. */
 export function getAssignedJobs(params = {}) {
   return request(`/phone-verifications/logs/assigned-jobs${qs(params)}`);

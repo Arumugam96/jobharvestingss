@@ -84,7 +84,10 @@ export const StatCard = ({ value, label, color, sub, onClick, active, title }) =
       onClick={onClick}
       onKeyDown={clickable ? (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onClick(); } } : undefined}
       style={{
-        flex: 1, minWidth: 150, padding: "7px 14px", "--tint": hexToTint(color, 0.13), "--tint2": hexToTint(color, 0.04),
+        // border-box: the 150px minimum includes padding + border, so the tile never
+        // outgrows a minmax(150px, 1fr) grid column (it spilled ~30px into its
+        // neighbour at 100% zoom when padding was added on top).
+        flex: 1, minWidth: 150, boxSizing: "border-box", padding: "7px 14px", "--tint": hexToTint(color, 0.13), "--tint2": hexToTint(color, 0.04),
         ...(clickable && { cursor: "pointer" }),
         ...(active && { boxShadow: `0 0 0 2px ${color}` }),
       }}

@@ -1619,7 +1619,8 @@ async def _phone_entries(db: AsyncSession) -> list[dict[str, Any]]:
     return entries
 
 
-async def phone_inventory(db: AsyncSession) -> list[dict[str, Any]]:
+async def phone_inventory(db: AsyncSession, *, since: datetime | None = None,
+                          until: datetime | None = None) -> list[dict[str, Any]]:
     """Every DISTINCT phone number the tenant holds — one entry per phone_key (trailing
     10 digits, app.core.contact_keys), so a number on three jobs and on their recruiter
     is ONE contact. The entry shown for a number is its newest job/company entry (one
@@ -1627,9 +1628,18 @@ async def phone_inventory(db: AsyncSession) -> list[dict[str, Any]]:
     ``occurrences`` (how many phone fields hold the number) and ``_entries`` (all of
     them, for searching; internal — list_phones drops it). Newest first. Its size is
     the "Total contacts" figure on Phone logs (count_unique_phones), counted the same
-    way as the jobs pages' "Contacts" card (GET /jobs/facets unique_phones)."""
+    way as the jobs pages' "Contacts" card (GET /jobs/facets unique_phones).
+
+    `since` (inclusive) / `until` (exclusive) — the Phone logs date range — keep only the
+    phone fields added (job / recruiter created) within it, so a number counts when it
+    was added in the range."""
     groups: dict[str, list[dict[str, Any]]] = {}
     for e in await _phone_entries(db):
+        at = e["added_at"]
+        if since is not None and (at is None or at < since):
+            continue
+        if until is not None and (at is None or at >= until):
+            continue
         groups.setdefault(_phone_dedup_key(e["phone"]), []).append(e)
     out = []
     for entries in groups.values():
@@ -1639,20 +1649,23 @@ async def phone_inventory(db: AsyncSession) -> list[dict[str, Any]]:
     return out
 
 
-async def count_unique_phones(db: AsyncSession) -> int:
-    """The Phone logs "Total contacts" figure: distinct phone numbers the tenant holds
-    (phone_inventory's size)."""
-    return len(await phone_inventory(db))
+async def count_unique_phones(db: AsyncSession, *, since: datetime | None = None,
+                              until: datetime | None = None) -> int:
+    """The Phone logs "Total contacts" figure: distinct phone numbers the tenant holds,
+    added within the date range when given (phone_inventory's size)."""
+    return len(await phone_inventory(db, since=since, until=until))
 
 
 async def list_phones(
     db: AsyncSession, *, source: str = "", q: str = "", page: int = 1, page_size: int = 50,
+    since: datetime | None = None, until: datetime | None = None,
 ) -> dict[str, Any]:
     """The Phone logs "Total contacts" drill-down: phone_inventory (one row per distinct
     number) filtered by `source` (the shown entry's source, so the per-source counts
     add up to the total) and free-text `q` (number, name, company, job title — of ANY
-    entry holding the number), paginated. `by_source` counts ignore both filters."""
-    entries = await phone_inventory(db)
+    entry holding the number), paginated. `by_source` counts ignore both filters but
+    follow the date range (`since` / `until`), like the rows and the tile."""
+    entries = await phone_inventory(db, since=since, until=until)
     by_source = dict.fromkeys(PHONE_SOURCES, 0)
     for e in entries:
         by_source[e["source"]] += 1
@@ -1679,7 +1692,8 @@ def _is_assigned():
 
 
 async def count_assigned_jobs(db: AsyncSession, email: str | None = None,
-                              since: datetime | None = None, *, called: bool = False) -> int:
+                              since: datetime | None = None, *, until: datetime | None = None,
+                              called: bool = False) -> int:
     """Jobs currently self-assigned in the tenant, whether or not anyone has called them
     (only those assigned to `email` when given — one person's count; only those
     assigned on or after `since` when given — the Phone logs Date filter). With
@@ -1690,6 +1704,8 @@ async def count_assigned_jobs(db: AsyncSession, email: str | None = None,
         conds.append(func.lower(ScrapedJobORM.assigned_to_email) == email.lower())
     if since is not None:
         conds.append(ScrapedJobORM.assigned_at >= since)
+    if until is not None:  # exclusive end of the date range
+        conds.append(ScrapedJobORM.assigned_at < until)
     if called:
         conds.append(select(PhoneCallLogORM.id).where(
             PhoneCallLogORM.job_id == ScrapedJobORM.id,
@@ -1704,6 +1720,7 @@ async def count_assigned_jobs(db: AsyncSession, email: str | None = None,
 async def list_assigned_jobs(
     db: AsyncSession, *, q: str = "", page: int = 1, page_size: int = 50,
     owner_id: str | None = None, since: datetime | None = None,
+    until: datetime | None = None,
 ) -> dict[str, Any]:
     """The Phone logs "Self-assigned jobs" drill-down: every job currently assigned in
     the tenant (called or not), most recently assigned first, with its number, call
@@ -1718,6 +1735,8 @@ async def list_assigned_jobs(
         conds.append(func.lower(J.assigned_to_email) == email.lower())
     if since is not None:
         conds.append(J.assigned_at >= since)
+    if until is not None:
+        conds.append(J.assigned_at < until)
     term = (q or "").strip().lower()
     if term:
         like = f"%{term}%"
@@ -2036,6 +2055,7 @@ async def list_logs(
     reminder: str = "",
     q: str = "",
     since: datetime | None = None,
+    until: datetime | None = None,
     page: int = 1,
     page_size: int = 50,
     owner_id: str | None = None,
@@ -2052,8 +2072,9 @@ async def list_logs(
     within `since` and, with `owner_id`, to that user), `called_assigned_jobs` (the
     subset of those with at least one non-cleared call, any time — same assignee and
     `since` conditions, so it never exceeds `assigned_jobs`; neither follows `q`,
-    `assignment` or `reminder`) and `total_phones` (distinct phone numbers held —
-    count_unique_phones, workspace-wide) fill the tiles.
+    `assignment` or `reminder`) and `total_phones` (distinct phone numbers added in the
+    date range — count_unique_phones, workspace-wide) fill the tiles. The date range is
+    `since` (inclusive) .. `until` (exclusive); every tile follows it.
 
     `owner_id` keeps only the calls owned by that user (assigned_to_user_id) — the
     admin's assignee filter, or the forced scope of a business lead. `own_email`
@@ -2062,7 +2083,8 @@ async def list_logs(
     `viewer` (the caller) sets each item's `can_edit` (see can_edit_log); without
     one every item reads `can_edit: false`. Items are shaped by _log_item."""
     now = _now()
-    conds = _log_filter_conds(owner_id=owner_id, since=since, assignment=assignment, q=q)
+    conds = _log_filter_conds(owner_id=owner_id, since=since, until=until,
+                              assignment=assignment, q=q)
 
     def scoped(stmt, *extra):
         """Apply the call-log -> job outer join, the shared filters plus ``extra`` conditions,
@@ -2081,14 +2103,17 @@ async def list_logs(
     # job assigned to them), and so is its "N called" line — the subset of those jobs
     # with a non-cleared call, counted under the very same conditions.
     assigned_since = since if own_email is None else None
+    assigned_until = until if own_email is None else None
     assignee_email = own_email
     if assignee_email is None and owner_id is not None:
         assignee_email = (await db.execute(
             select(UserORM.email).where(UserORM.id == owner_id))).scalar_one_or_none() or ""
-    assigned_jobs = await count_assigned_jobs(db, assignee_email, assigned_since)
+    assigned_jobs = await count_assigned_jobs(db, assignee_email, assigned_since,
+                                              until=assigned_until)
     called_assigned_jobs = await count_assigned_jobs(
-        db, assignee_email, assigned_since, called=True)
-    total_phones = None if own_email is not None else await count_unique_phones(db)
+        db, assignee_email, assigned_since, until=assigned_until, called=True)
+    total_phones = (None if own_email is not None
+                    else await count_unique_phones(db, since=since, until=until))
     answered, unanswered = int(by_status.get("answered", 0)), int(by_status.get("unanswered", 0))
 
     row_conds = [PhoneCallLogORM.call_status == status] if status in CALL_STATUSES else []
@@ -2125,14 +2150,18 @@ async def list_logs(
 
 
 def _log_filter_conds(*, owner_id: str | None = None, since: datetime | None = None,
-                      assignment: str = "", q: str = "") -> list:
+                      until: datetime | None = None, assignment: str = "",
+                      q: str = "") -> list:
     """The Phone logs filters shared by the Calls and By-contact views (pair with
-    _log_joins): non-cleared, owner, since, job assignment and free text."""
+    _log_joins): non-cleared, owner, date range (`since` inclusive, `until`
+    exclusive), job assignment and free text."""
     conds: list = [PhoneCallLogORM.cleared_at.is_(None)]
     if owner_id is not None:
         conds.append(PhoneCallLogORM.assigned_to_user_id == owner_id)
     if since is not None:
         conds.append(PhoneCallLogORM.created_at >= since)
+    if until is not None:
+        conds.append(PhoneCallLogORM.created_at < until)
     if assignment == "assigned":
         conds.append(_is_assigned())
     elif assignment == "unassigned":
@@ -2166,6 +2195,7 @@ async def list_contacts(
     reminder: str = "",
     q: str = "",
     since: datetime | None = None,
+    until: datetime | None = None,
     outcome: str = "",
     revisit_due: bool = False,
     page: int = 1,
@@ -2187,7 +2217,8 @@ async def list_contacts(
     now = _now()
     L = PhoneCallLogORM
     k = phone_key_sql()
-    conds = _log_filter_conds(owner_id=owner_id, since=since, assignment=assignment, q=q)
+    conds = _log_filter_conds(owner_id=owner_id, since=since, until=until,
+                              assignment=assignment, q=q)
     if status in CALL_STATUSES:
         conds.append(L.call_status == status)
     if reminder in REMINDER_STATES:

@@ -21,6 +21,9 @@ import LogCallShield from "../components/LogCallShield";
  * drill-downs, so those tiles aren't clickable for them). The route sits behind
  * PhoneLogsGate; the backend 403s everyone else. Filters and paging run
  * server-side; the tiles ignore the status filter so the split stays visible.
+ * Date range (DateRangeFilter): a preset or From / To local days, sent as date_from /
+ * date_to + tz_offset_min. Every tile, every view and every export follows it (Total
+ * contacts = numbers added in the range); the page re-fetches quietly every minute.
  * The tiles double as view switches: the call tiles show the call log (filtered by
  * status), "Total phones" lists every number held (/logs/phones) and
  * "Self-assigned jobs" lists every assigned job, called or not (/logs/assigned-jobs).
@@ -46,12 +49,65 @@ const ASSIGNMENT_OPTIONS = [
   { value: "assigned", label: "Self-assigned" },
   { value: "unassigned", label: "Unassigned" },
 ];
-const DAYS_OPTIONS = [
-  { value: "1", label: "Last 24 hours" },
-  { value: "7", label: "Last 7 days" },
-  { value: "30", label: "Last 30 days" },
-  { value: "0", label: "All time" },
+/* Date range: `from` / `to` are LOCAL calendar days ("YYYY-MM-DD", both inclusive; ""
+ * = open end). The API gets them as date_from / date_to + tz_offset_min, so every view,
+ * every tile and every export covers exactly the picked days. */
+const pad2 = (n) => String(n).padStart(2, "0");
+/** A Date as local "YYYY-MM-DD". */
+const ymd = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+/** The local day `n` days before today, as "YYYY-MM-DD". */
+const daysAgo = (n) => { const d = new Date(); d.setDate(d.getDate() - n); return ymd(d); };
+const DATE_PRESETS = [
+  { value: "today", label: "Today", range: () => [daysAgo(0), daysAgo(0)] },
+  { value: "yesterday", label: "Yesterday", range: () => [daysAgo(1), daysAgo(1)] },
+  { value: "7", label: "Last 7 days", range: () => [daysAgo(6), daysAgo(0)] },
+  { value: "30", label: "Last 30 days", range: () => [daysAgo(29), daysAgo(0)] },
+  { value: "month", label: "This month", range: () => { const d = new Date(); return [ymd(new Date(d.getFullYear(), d.getMonth(), 1)), ymd(d)]; } },
+  { value: "all", label: "All time", range: () => ["", ""] },
 ];
+/** The preset matching a from/to pair, or "custom". */
+const presetOf = (from, to) => DATE_PRESETS.find((p) => { const [f, t] = p.range(); return f === from && t === to; })?.value || "custom";
+/** API params for a filters' date range. */
+const rangeParams = ({ from, to }) => ({
+  date_from: from || "", date_to: to || "", tz_offset_min: from || to ? new Date().getTimezoneOffset() : "",
+});
+/** "Dec 1, 2026 – Dec 7, 2026" / "All time" / "Since …" / "Until …". */
+const fmtDay = (s) => new Date(`${s}T00:00:00`).toLocaleDateString(undefined, { dateStyle: "medium" });
+const rangeLabel = ({ from, to }) => {
+  if (!from && !to) return "All time";
+  if (from && to) return from === to ? fmtDay(from) : `${fmtDay(from)} – ${fmtDay(to)}`;
+  return from ? `Since ${fmtDay(from)}` : `Until ${fmtDay(to)}`;
+};
+/** File-name slug for a range: "2026-12-01_to_2026-12-07" / "all-time". */
+const rangeSlug = ({ from, to }) => (!from && !to ? "all-time" : `${from || "start"}_to_${to || today()}`);
+
+/** "Date range" filter field: a preset menu plus From / To day pickers. Typing a day
+ * switches the menu to "Custom range"; a From after To pulls the other end along so the
+ * range is never inverted. Spans two filter-bar columns. */
+function DateRangeFilter({ from, to, onChange }) {
+  const preset = presetOf(from, to);
+  const max = daysAgo(0);
+  const setFrom = (v) => onChange(v, to && v && v > to ? v : to);
+  const setTo = (v) => onChange(from && v && v < from ? v : from, v);
+  const input = { flex: "1 1 0", minWidth: 0, padding: "0 8px" };
+  return (
+    <div className="ha-filter-field" style={{ gridColumn: "span 2" }}>
+      <span>Date range</span>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+        <select className="ha-input ha-select" aria-label="Date range preset" value={preset} style={{ flex: "0 1 132px" }}
+          onChange={(e) => { const p = DATE_PRESETS.find((x) => x.value === e.target.value); if (p) onChange(...p.range()); }}>
+          {DATE_PRESETS.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
+          {preset === "custom" && <option value="custom">Custom range</option>}
+        </select>
+        <input type="date" className="ha-input" aria-label="From date" value={from} max={to || max}
+          onChange={(e) => setFrom(e.target.value)} style={input} />
+        <span style={{ color: C.textSoft, fontSize: 12.5 }}>to</span>
+        <input type="date" className="ha-input" aria-label="To date" value={to} min={from || undefined} max={max}
+          onChange={(e) => setTo(e.target.value)} style={input} />
+      </div>
+    </div>
+  );
+}
 const REMINDER_OPTIONS = [
   { value: "", label: "All reminders" },
   { value: "scheduled", label: "Scheduled" },
@@ -531,13 +587,17 @@ function usePagedFetch(fetcher, params, reloadKey, errorText) {
 }
 
 /** "Total contacts" drill-down: one row per DISTINCT job poster / company HR / recruiter
- *  number held (its newest job entry shown); `occurrences` = how many places hold it. */
-function PhonesPanel({ reloadKey, exportRef, onLogged }) {
+ *  number held (its newest job entry shown); `occurrences` = how many places hold it.
+ *  `range` (the page's date range) keeps numbers added within it, like the tile. */
+function PhonesPanel({ range, reloadKey, exportRef, onLogged }) {
   const [source, setSource] = useState("");
   const [page, setPage] = useState(1);
   const [query, setQuery, q] = useDebouncedSearch(() => setPage(1));
+  const rangeKey = `${range.from}|${range.to}`;
+  useEffect(() => { setPage(1); }, [rangeKey]);
+  const dates = rangeParams(range);
   const { data, loading, error } = usePagedFetch(
-    getPhoneInventory, { source, q, page, page_size: PAGE_SIZE }, reloadKey, "Couldn't load phone numbers.");
+    getPhoneInventory, { source, q, ...dates, page, page_size: PAGE_SIZE }, reloadKey, "Couldn't load phone numbers.");
   const items = data?.items || [];
   const by = data?.by_source || {};
   const sourceOptions = [
@@ -545,9 +605,9 @@ function PhonesPanel({ reloadKey, exportRef, onLogged }) {
     ...Object.entries(PHONE_SOURCES).map(([value, s]) => ({ value, label: `${s.label} (${by[value] ?? 0})` })),
   ];
   exportRef.current = async () => {
-    const all = await fetchAllPages(getPhoneInventory, { source, q });
+    const all = await fetchAllPages(getPhoneInventory, { source, q, ...dates });
     return {
-      name: `phone-contacts${source ? `-${source}` : ""}-${today()}`, sheet: "Contacts",
+      name: `phone-contacts${source ? `-${source}` : ""}-${rangeSlug(range)}`, sheet: "Contacts",
       head: ["Phone", "Source", "Name", "Job title", "Company", "Added", "Appears in"],
       rows: all.map((r) => [r.phone, PHONE_SOURCES[r.source]?.label || r.source, r.name, r.job_title, r.company, fmtTime(r.added_at), r.occurrences || 1]),
     };
@@ -559,6 +619,7 @@ function PhonesPanel({ reloadKey, exportRef, onLogged }) {
       <div className="ha-card ha-filterbar" style={{ padding: "11px 14px", gridTemplateColumns: "repeat(2, minmax(0, 1fr))" }}>
         <Select label="Source" value={source} onChange={(v) => { setSource(v); setPage(1); }} options={sourceOptions} />
         <SearchBox value={query} onChange={setQuery} placeholder="Search number, name, company, job…" label="Search phone numbers" />
+        <div style={{ ...SUBLINE, gridColumn: "1 / -1" }}>Numbers added: {rangeLabel(range)}.</div>
       </div>
       <div className="ha-card" style={{ overflow: "hidden" }}>
         <div className="ha-table-scroll">
@@ -609,23 +670,24 @@ function PhonesPanel({ reloadKey, exportRef, onLogged }) {
 }
 
 /** "Self-assigned jobs" drill-down: every currently assigned job, called or not —
- *  within the page's Date (`days`) and Assignee filters, the same scope as the tile. */
-function AssignedJobsPanel({ days, assignee, reloadKey, exportRef, onLogged }) {
+ *  within the page's date range (`range`) and Assignee filter, the same scope as the tile. */
+function AssignedJobsPanel({ range, assignee, reloadKey, exportRef, onLogged }) {
   const navigate = useNavigate();
   // Admin-only panel: admins may open any self-assigned job (the lock exempts them),
   // so a row click opens the job here, Ctrl/Cmd/middle-click in a new tab.
   const jobHref = (row) => `/jobs/${encodeURIComponent(row.job_id)}`;
   const [page, setPage] = useState(1);
   const [query, setQuery, q] = useDebouncedSearch(() => setPage(1));
-  useEffect(() => { setPage(1); }, [days, assignee]);
+  const rangeKey = `${range.from}|${range.to}`;
+  useEffect(() => { setPage(1); }, [rangeKey, assignee]);
+  const dates = rangeParams(range);
   const { data, loading, error } = usePagedFetch(
-    getAssignedJobs, { q, days, assignee, page, page_size: PAGE_SIZE }, reloadKey, "Couldn't load self-assigned jobs.");
+    getAssignedJobs, { q, ...dates, assignee, page, page_size: PAGE_SIZE }, reloadKey, "Couldn't load self-assigned jobs.");
   const items = data?.items || [];
-  const daysLabel = DAYS_OPTIONS.find((o) => o.value === String(days))?.label;
   exportRef.current = async () => {
-    const all = await fetchAllPages(getAssignedJobs, { q, days, assignee });
+    const all = await fetchAllPages(getAssignedJobs, { q, ...dates, assignee });
     return {
-      name: `self-assigned-jobs-${today()}`, sheet: "Self-assigned jobs",
+      name: `self-assigned-jobs-${rangeSlug(range)}`, sheet: "Self-assigned jobs",
       head: ["Job title", "Company", "Assigned to", "Assigned on", "Phone", "Calls", "Last call status", "Last call outcome", "Last call at"],
       rows: all.map((r) => [r.job_title, r.company, r.assigned_to?.name, fmtTime(r.assigned_at), r.phone, r.calls,
         r.last_call ? statusLabel(r.last_call.status) : "Not called yet",
@@ -639,12 +701,10 @@ function AssignedJobsPanel({ days, assignee, reloadKey, exportRef, onLogged }) {
       {error && <div className="ha-errbanner">{error}</div>}
       <div className="ha-card ha-filterbar" style={{ padding: "11px 14px", gridTemplateColumns: "minmax(0, 1fr)" }}>
         <SearchBox value={query} onChange={setQuery} placeholder="Search job, company, assignee…" label="Search self-assigned jobs" />
-        {(days !== "0" || assignee) && (
-          <div style={SUBLINE}>
-            Assigned {days !== "0" ? `in the ${(daysLabel || "").toLowerCase()}` : "any time"}
-            {assignee ? " to the picked assignee" : ""} (the Date / Assignee filters on the Calls view).
-          </div>
-        )}
+        <div style={SUBLINE}>
+          Assigned: {rangeLabel(range)}
+          {assignee ? ", to the picked assignee (the Assignee filter on the Calls view)" : ""}.
+        </div>
       </div>
       <div className="ha-card" style={{ overflow: "hidden" }}>
         <div className="ha-table-scroll">
@@ -698,8 +758,20 @@ function AssignedJobsPanel({ days, assignee, reloadKey, exportRef, onLogged }) {
   );
 }
 
-const DEFAULT_FILTERS = { status: "", assignment: "", reminder: "", days: "7", assignee: "" };
+const DEFAULT_FILTERS = { status: "", assignment: "", reminder: "", from: "", to: "", assignee: "" };
 const SAVED_VIEW_KEY = "phoneLogs.savedView";
+// The stat tiles and the list on screen re-fetch quietly this often while the tab is
+// visible (and right away when it becomes visible again), so they stay current.
+const AUTO_REFRESH_MS = 60_000;
+
+/** Starting filters: the saved view's, else the defaults with the last 7 days. A view
+ * saved before the date range existed (it had `days`) falls back to the last 7 days. */
+function initialFilters(saved) {
+  const { days, ...rest } = saved || {};
+  const [from, to] = DATE_PRESETS.find((p) => p.value === "7").range();
+  const hasRange = Object.prototype.hasOwnProperty.call(rest, "from");
+  return { ...DEFAULT_FILTERS, from, to, ...rest, ...(hasRange ? {} : { from, to }) };
+}
 
 /** The Phone logs view saved earlier in this browser tab ({} when none / unreadable). */
 function loadSavedView() {
@@ -727,12 +799,17 @@ export default function PhoneLogsPage() {
   const [saved] = useState(loadSavedView);
   const [view, setView] = useState(saved.view || "calls");
   // `assignee` is a business lead's user id (admins only; "" = everyone).
-  const [filters, setFilters] = useState({ ...DEFAULT_FILTERS, ...(saved.filters || {}) });
+  const [filters, setFilters] = useState(() => initialFilters(saved.filters));
   const [assignee, setAssignee] = useState(saved.assignee || null); // the picked {id, name, email}, for the picker label
   const [page, setPage] = useState(saved.page || 1);
   const [query, setQuery, q] = useDebouncedSearch(() => setPage(1), saved.query || "");
   // Never send `assignee` for a non-admin: the backend 403s a business lead passing one.
-  const logParams = isAdmin ? filters : { ...filters, assignee: "" };
+  // The date range goes out as date_from / date_to (+ tz offset), not as from / to.
+  const range = { from: filters.from, to: filters.to };
+  const logParams = {
+    status: filters.status, assignment: filters.assignment, reminder: filters.reminder,
+    assignee: isAdmin ? filters.assignee : "", ...rangeParams(range),
+  };
   const requestParams = { ...logParams, q, page, page_size: PAGE_SIZE };
   // The call log for these exact params, cached: on Back the rows (and so the saved
   // scroll position) come back at once, then refresh quietly.
@@ -761,6 +838,18 @@ export default function PhoneLogsPage() {
 
   /** Update one filter and jump back to page 1. */
   const setFilter = (key, value) => { setFilters((f) => ({ ...f, [key]: value })); setPage(1); };
+  /** Set the date range (local "YYYY-MM-DD" days, "" = open) and jump back to page 1. */
+  const setRange = (from, to) => { setFilters((f) => ({ ...f, from, to })); setPage(1); };
+
+  // Keep the tiles and the list current: a quiet re-fetch every AUTO_REFRESH_MS while
+  // the tab is visible, and at once when the user comes back to it. Cached views don't
+  // flash a loading state (see usePagedFetch / the call-log effect below).
+  useEffect(() => {
+    const bump = () => { if (document.visibilityState === "visible") setReloadKey((k) => k + 1); };
+    const t = setInterval(bump, AUTO_REFRESH_MS);
+    document.addEventListener("visibilitychange", bump);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", bump); };
+  }, []);
   /** Pick (or clear, with null) the Assignee filter. */
   const pickAssignee = (user) => { setAssignee(user); setFilter("assignee", user ? String(user.id) : ""); };
   /** Show the call log filtered to `status` ("" = all). */
@@ -851,10 +940,9 @@ export default function PhoneLogsPage() {
   if ((view === "calls" || ownScope) && mode === "calls") {
     exportRef.current = async () => {
       const all = await fetchAllPages(getPhoneLogs, { ...logParams, q });
-      const days = filters.days === "0" ? "all-time" : `last-${filters.days}-days`;
       const who = assignee && logParams.assignee ? `-${String(assignee.name || assignee.email || assignee.id).toLowerCase().replace(/[^a-z0-9]+/g, "-")}` : "";
       return {
-        name: `phone-logs-${filters.status || "all"}${who}-${days}-${today()}`, sheet: "Phone logs",
+        name: `phone-logs-${filters.status || "all"}${who}-${rangeSlug(range)}`, sheet: "Phone logs",
         head: ["Status", "Call outcome", "Outcome details", "Comments", "Job title", "Company", "Phone", "POC", "Called by",
           "Assigned to", "Called at", "Reminder", "Reminder time"],
         rows: all.map((r) => [statusLabel(r.status), outcomeInfo(r.status, r.outcome)?.label || "", outcomeDetailText(r.details),
@@ -890,6 +978,7 @@ export default function PhoneLogsPage() {
             {ownScope
               ? "The calls you've logged, and the jobs you've self-assigned."
               : "Every logged call in this workspace, including jobs self-assigned by others. Visible to admins only."}
+            {" "}<span style={{ fontWeight: 600 }}>Showing: {rangeLabel(range)}.</span>
           </p>
         </div>
         <div className="ha-pagehead-actions">
@@ -937,17 +1026,24 @@ export default function PhoneLogsPage() {
           )}
         </div>
 
-        {!ownScope && view === "phones" && <PhonesPanel reloadKey={reloadKey} exportRef={exportRef} onLogged={() => setReloadKey((k) => k + 1)} />}
-        {!ownScope && view === "assigned" && <AssignedJobsPanel days={filters.days} assignee={filters.assignee} reloadKey={reloadKey} exportRef={exportRef} onLogged={() => setReloadKey((k) => k + 1)} />}
+        {/* The drill-downs follow the same date range; let it be changed from there too. */}
+        {!ownScope && (view === "phones" || view === "assigned") && (
+          <div className="ha-card ha-filterbar" style={{ padding: "11px 14px", gridTemplateColumns: "repeat(4, minmax(0, 1fr))" }}>
+            <DateRangeFilter from={filters.from} to={filters.to} onChange={setRange} />
+          </div>
+        )}
+        {!ownScope && view === "phones" && <PhonesPanel range={range} reloadKey={reloadKey} exportRef={exportRef} onLogged={() => setReloadKey((k) => k + 1)} />}
+        {!ownScope && view === "assigned" && <AssignedJobsPanel range={range} assignee={filters.assignee} reloadKey={reloadKey} exportRef={exportRef} onLogged={() => setReloadKey((k) => k + 1)} />}
 
         {(view === "calls" || ownScope) && (
           <>
             <ViewToggle value={mode} onChange={setMode} />
-            <div className="ha-card ha-filterbar" style={{ padding: "11px 14px", gridTemplateColumns: `repeat(${(isAdmin ? 5 : 4) + (mode === "contacts" ? 1 : 0)}, minmax(0, 1fr))` }}>
+            {/* The date range field spans two columns (preset + From / To). */}
+            <div className="ha-card ha-filterbar" style={{ padding: "11px 14px", gridTemplateColumns: `repeat(${(isAdmin ? 6 : 5) + (mode === "contacts" ? 1 : 0)}, minmax(0, 1fr))` }}>
               <Select label="Status" value={filters.status} onChange={(v) => setFilter("status", v)} options={STATUS_OPTIONS} />
               <Select label="Assignment" value={filters.assignment} onChange={(v) => setFilter("assignment", v)} options={ASSIGNMENT_OPTIONS} />
               <Select label="Reminder" value={filters.reminder} onChange={(v) => setFilter("reminder", v)} options={REMINDER_OPTIONS} />
-              <Select label="Date" value={filters.days} onChange={(v) => setFilter("days", v)} options={DAYS_OPTIONS} />
+              <DateRangeFilter from={filters.from} to={filters.to} onChange={setRange} />
               {isAdmin && <AssigneeFilter value={assignee} onChange={pickAssignee} />}
               {mode === "contacts" && (
                 <Select label="Latest outcome" value={latestOutcome} onChange={setLatestOutcome} options={LATEST_OUTCOME_OPTIONS} />
