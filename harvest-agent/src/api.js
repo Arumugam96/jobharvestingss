@@ -301,6 +301,20 @@ export function getLatestJobComments(jobIds = []) {
   return request(`/jobs/comments/latest?job_ids=${encodeURIComponent(ids)}`);
 }
 
+/** POST /jobs/{id}/convert-lead — convert a My Workspace job into an active lead.
+ * `dueDate` is "YYYY-MM-DD" (today or later). 409 when already converted. Returns the lead. */
+export function convertJobToLead(jobId, { demandCount, dueDate }) {
+  return request(`/jobs/${encodeURIComponent(jobId)}/convert-lead`, {
+    method: "POST",
+    body: JSON.stringify({ demand_count: demandCount, due_date: dueDate }),
+  });
+}
+
+/** GET /jobs/leads/active — my active leads (admins: every lead), soonest due first. Returns { items }. */
+export function getActiveLeads() {
+  return request("/jobs/leads/active");
+}
+
 /** DELETE /jobs/{id}/assign — release a job you assigned to yourself (403 for anyone else). */
 export function unassignJob(jobId) {
   return request(`/jobs/${encodeURIComponent(jobId)}/assign`, { method: "DELETE" });

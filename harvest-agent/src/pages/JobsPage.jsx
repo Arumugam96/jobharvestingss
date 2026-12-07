@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
-import { Wrench, ArrowLeft, XCircle, Plus } from "lucide-react";
-import { getJobs, getJobsFacets, ApiError, downloadJsonUrl, downloadExcelUrl } from "../api";
+import { Wrench, ArrowLeft, XCircle, Plus, TrendingUp } from "lucide-react";
+import { getJobs, getJobsFacets, getActiveLeads, ApiError, downloadJsonUrl, downloadExcelUrl } from "../api";
 import { C } from "../theme";
 import { Select /* , StatCard */ } from "../components/ui";
 import ExportButton from "../components/ExportButton";
@@ -75,6 +75,23 @@ export default function JobsPage({ onNavigate, onBack, onView, pageSizeSel, onPa
   // My Workspace "Add job" (admins + business leads — POST /jobs/manual 403s others).
   const canAddJob = library && canViewPhoneLogs;
   const [addingJob, setAddingJob] = useState(false);
+  // My Workspace: how many active leads I have (the header button's badge), and the
+  // "moved to Active Leads" toast after a row's Convert.
+  const [leadCount, setLeadCount] = useState(null);
+  const [convertToast, setConvertToast] = useState("");
+  useEffect(() => {
+    if (!library) return undefined;
+    let cancelled = false;
+    getActiveLeads()
+      .then((res) => { if (!cancelled) setLeadCount((res?.items || []).length); })
+      .catch(() => { /* badge just stays hidden */ });
+    return () => { cancelled = true; };
+  }, [library]);
+  useEffect(() => {
+    if (!convertToast) return undefined;
+    const t = setTimeout(() => setConvertToast(""), 6000);
+    return () => clearTimeout(t);
+  }, [convertToast]);
   const location = useLocation();
   // Seed from the persistent cache when we're returning to the SAME view (its URL
   // search matches what the cached rows were fetched for) — so the list renders
@@ -364,6 +381,26 @@ export default function JobsPage({ onNavigate, onBack, onView, pageSizeSel, onPa
           </p>
         </div>
         <div className="ha-pagehead-actions">
+          {library && (
+            <a
+              className="ha-btn ha-btn-secondary"
+              {...linkProps("/active-leads", () => onNavigate("active-leads"))}
+              title="Open Active Leads — the jobs you converted, with their demand and due dates"
+              style={{
+                textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 8,
+                height: 36, padding: "0 14px", borderRadius: 999, fontSize: 13.5, fontWeight: 700,
+                whiteSpace: "nowrap", boxSizing: "border-box",
+              }}
+            >
+              <TrendingUp size={15} color={C.primary} /> Active Leads
+              {leadCount !== null && (
+                <span style={{
+                  fontSize: 11.5, fontWeight: 700, borderRadius: 999, padding: "1px 8px", minWidth: 20, textAlign: "center",
+                  background: leadCount ? C.primary : C.border, color: leadCount ? "#fff" : C.textSoft,
+                }}>{leadCount}</span>
+              )}
+            </a>
+          )}
           {canAddJob && (
             <button
               className="ha-btn"
@@ -495,9 +532,13 @@ export default function JobsPage({ onNavigate, onBack, onView, pageSizeSel, onPa
           facets={facets}
           onParamsChange={handleParamsChange}
           serverExtraParams={serverExtraParams}
-          minWidth={library ? 1158 : 1410}
+          minWidth={library ? 1278 : 1410}
           workspace={library}
           onDataChanged={refresh}
+          onConverted={library ? (lead, job) => {
+            setLeadCount((n) => (n ?? 0) + 1);
+            setConvertToast(`${job.title} moved to Active Leads`);
+          } : undefined}
           pageSize={Number(pageSizeSel)}
           urlState={urlState}
           lockedSource={demand ? DEMAND_SOURCE : ""}
@@ -514,6 +555,20 @@ export default function JobsPage({ onNavigate, onBack, onView, pageSizeSel, onPa
           <span>Showing {pageJobs.length} of {pageTotal} matching posting{plural(pageTotal)}</span>
         </div>
       </div>
+      {convertToast && (
+        <div role="status" style={{
+          position: "fixed", left: "50%", bottom: 26, transform: "translateX(-50%)", zIndex: 1100,
+          background: "#0F2A4A", color: "#fff", borderRadius: 10, padding: "12px 16px",
+          display: "flex", alignItems: "center", gap: 14, fontSize: 13.5,
+          boxShadow: "0 10px 30px rgba(15,23,42,.35)",
+        }}>
+          <span>{convertToast}</span>
+          <button type="button" onClick={() => { setConvertToast(""); onNavigate("active-leads"); }}
+            style={{ background: "none", border: "none", color: "#93C5FD", fontWeight: 700, fontSize: 13.5, padding: 0, cursor: "pointer", fontFamily: "inherit" }}>
+            View
+          </button>
+        </div>
+      )}
       {addingJob && (
         <AddJobModal
           onAdded={refresh}

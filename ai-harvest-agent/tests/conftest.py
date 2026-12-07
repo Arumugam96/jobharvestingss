@@ -93,6 +93,7 @@ async def engine():
     import app.models.job_assignment_rotation  # noqa: F401 — registers job_assignment_rotation
     import app.models.company_override  # noqa: F401 — registers company_overrides / classification_keywords
     import app.models.job_comment  # noqa: F401 — registers job_comments
+    import app.models.active_lead  # noqa: F401 — registers active_leads
 
     eng = create_async_engine(TEST_DB_URL, echo=False)
     async with eng.begin() as conn:

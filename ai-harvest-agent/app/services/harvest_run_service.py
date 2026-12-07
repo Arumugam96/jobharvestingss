@@ -42,6 +42,7 @@ from app.core.location import normalize_location_key, parse_location
 from app.core.tenant_context import apply_tenant, bind_session_tenant, get_current_tenant_id
 from app.services.job_assignment_service import assignment_view
 from app.core.text_formatting import html_description_to_text, normalize_job_title
+from app.models.active_lead import ActiveLeadORM
 from app.models.harvest_run import (
     CompanyLocationContactORM,
     HarvestRunORM,
@@ -258,6 +259,11 @@ def _job_filter_conditions(
         conds.extend(job_not_called_conds())  # needs RecruiterORM joined
     if assigned_to_email:
         conds.append(ScrapedJobORM.assigned_to_email == assigned_to_email)
+        # My Workspace: a job converted to an active lead moves to the Active Leads page.
+        conds.append(not_(exists().where(
+            ActiveLeadORM.job_id == ScrapedJobORM.id,
+            ActiveLeadORM.tenant_id == ScrapedJobORM.tenant_id,
+        )))
     token_exprs = _contact_token_exprs()
     selected = [token_exprs[t] for t in (contact or []) if t in token_exprs]
     needs_recruiter = bool(keyword or selected or called in ("contact", "no"))

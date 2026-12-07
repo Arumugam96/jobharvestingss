@@ -29,6 +29,7 @@ import PhoneLogsPage from "./pages/PhoneLogsPage";
 import PhoneCallPage from "./pages/PhoneCallPage";
 import UserRolesPage from "./pages/UserRolesPage";
 import CompanyClassificationPage from "./pages/CompanyClassificationPage";
+import ActiveLeadsPage from "./pages/ActiveLeadsPage";
 
 /* Per-tenant route guard: a page whose feature flag is off for the current
  * tenant redirects to /jobs. Presentation-level only — the backend enforces
@@ -330,6 +331,8 @@ export default function HarvestAgent({ onLogout }) {
           <Route index element={<Navigate to="/jobs" replace />} />
           <Route path="/jobs" element={<JobsRoute />} />
           <Route path="/library" element={<FeatureGate feature="jobs"><MyWorkspaceRoute /></FeatureGate>} />
+          {/* Active Leads — jobs converted from My Workspace (demand count + due date). */}
+          <Route path="/active-leads" element={<FeatureGate feature="jobs"><ActiveLeadsPage /></FeatureGate>} />
           <Route path="/history" element={<FeatureGate feature="history"><HistoryRoute /></FeatureGate>} />
           <Route path="/sources" element={<FeatureGate feature="sources"><SourcesRoute /></FeatureGate>} />
           <Route path="/leads" element={<FeatureGate feature="leads"><LeadIntelligencePage /></FeatureGate>} />

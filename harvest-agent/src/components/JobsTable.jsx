@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Search, Mail, Lock, Pencil, ExternalLink, UserMinus, ArrowUpDown, ArrowUp, ArrowDown } from "lucide-react";
+import { Search, Mail, Lock, Pencil, ExternalLink, UserMinus, ArrowUpDown, ArrowUp, ArrowDown, TrendingUp } from "lucide-react";
 import RowActionsMenu from "./RowActionsMenu";
+import ConvertLeadModal from "./ConvertLeadModal";
 import { phoneCountry } from "../lib/phoneCountry";
 import EmailComposeModal from "./EmailComposeModal";
 import LinkedInMessageModal from "./LinkedInMessageModal";
@@ -204,6 +205,9 @@ export default function JobsTable({
   // Client mode only: receives the rows passing every table filter except
   // `preFilter` (fires only when that set changes). Unused in server mode.
   onBaseFilteredChange = null,
+  // My Workspace: called with the lead after a row's "Convert" succeeds (the row
+  // leaves the table at once; the parent refetches and updates its Active Leads count).
+  onConverted = null,
 }) {
   // When `urlState`, the filter/search/sort/page state is mirrored to the URL
   // query string (so /jobs?company=…&page=2 is shareable and survives a refresh).
@@ -297,6 +301,11 @@ export default function JobsTable({
   const [assignModalJob, setAssignModalJob] = useState(null);
   const [assignOverrides, setAssignOverrides] = useState({}); // { [jobId]: assignedTo | null }
   const assignedOf = (j) => (j.id in assignOverrides ? assignOverrides[j.id] : j.assignedTo);
+  // My Workspace "Convert": the row being converted ({ job, pocName }) and the ids
+  // converted on this page — hidden at once, before the parent's refetch lands.
+  const [convertModal, setConvertModal] = useState(null);
+  const [convertedIds, setConvertedIds] = useState(() => new Set());
+  const hiddenInWorkspace = (j) => assignOverrides[j.id] === null || convertedIds.has(j.id);
   // Fresh rows carry the server's assignedTo — drop the session overlay so a
   // stale override never masks a newer server state.
   useEffect(() => { setAssignOverrides({}); }, [jobs]);
@@ -513,7 +522,7 @@ export default function JobsTable({
   const pageRows = serverMode ? filtered : filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize);
   // My Workspace hides a row the moment it's unassigned here (before the refetch
   // lands) — the empty state must count only the rows actually drawn.
-  const visibleRowCount = workspace ? pageRows.filter((j) => assignOverrides[j.id] !== null).length : pageRows.length;
+  const visibleRowCount = workspace ? pageRows.filter((j) => !hiddenInWorkspace(j)).length : pageRows.length;
 
   // Fetch outreach status for just the visible rows (keeps the query small vs.
   // the whole dataset). Merged into prior results so paged-away rows stay marked.
@@ -609,7 +618,7 @@ export default function JobsTable({
   // Posted date, Action. My Workspace is compact (fits at 90% zoom): actions menu,
   // Job title · Company (+ size), POC (+ title), Email, Mobile (+ country), Call
   // outcome, Comments.
-  const colCount = workspace ? 7 : 10;
+  const colCount = workspace ? 8 : 10;
 
   return (
     <>
@@ -663,6 +672,7 @@ export default function JobsTable({
                   <th className="ha-th ha-th-pinl" style={{ width: 180, minWidth: 180 }}>Mobile</th>
                   <PlainHeader label="Call outcome" width={190} />
                   <PlainHeader label="Comments" width={150} />
+                  <PlainHeader label="Action" width={120} />
                 </>) : (<>
                 {/* Widths rebalanced so Email gets room for a full address and the pinned
                     Contact column stays visible; contact cells ellipsize within these. */}
@@ -687,7 +697,7 @@ export default function JobsTable({
               )}
               {!loading && pageRows.map((j) => {
                 // My Workspace lists my assigned jobs only — a row just unassigned here leaves it.
-                if (workspace && assignOverrides[j.id] === null) return null;
+                if (workspace && hiddenInWorkspace(j)) return null;
                 // One normalized contact view per row — the cells below read the
                 // same values the filters, run stats and CSV export count.
                 const c = jobContact(j);
@@ -817,6 +827,17 @@ export default function JobsTable({
                           note: assignedTo?.note,
                         })}
                       />
+                    </td>
+                    <td className="ha-td">
+                      {/* Convert to an active lead (demand count + due date) — moves the
+                          job from My Workspace to the Active Leads page. */}
+                      {!locked && (
+                        <button type="button" className="ha-convert-btn"
+                          title="Convert to an active lead — add its demand count and due date"
+                          onClick={() => setConvertModal({ job: j, pocName: c.pocName })}>
+                          <TrendingUp size={13} /> Convert
+                        </button>
+                      )}
                     </td>
                   </>);
                   })() : (<>
@@ -974,6 +995,20 @@ export default function JobsTable({
         />
       )}
       {workspace && <JobCommentStyles />}
+      {convertModal && (
+        <ConvertLeadModal
+          job={convertModal.job}
+          pocName={convertModal.pocName}
+          onClose={() => setConvertModal(null)}
+          onConverted={(lead) => {
+            const id = convertModal.job.id;
+            setConvertedIds((prev) => new Set(prev).add(id));
+            setConvertModal(null);
+            onConverted?.(lead, convertModal.job);
+            onDataChanged?.();
+          }}
+        />
+      )}
       {commentModalJob && (
         <JobCommentModal
           job={commentModalJob}

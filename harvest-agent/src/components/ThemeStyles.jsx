@@ -142,6 +142,9 @@ const ThemeStyles = () => (
     .ha-ws-sub{display:block;margin-top:2px;font-size:12px;color:${C.textSoft};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
     .ha-ws-line{display:flex;align-items:center;gap:6px;min-width:0;}
     .ha-ws-ellip{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;}
+    .ha-convert-btn{display:inline-flex;align-items:center;gap:5px;border:1px solid #BFDBFE;background:${C.pale};color:${C.primary};border-radius:8px;padding:6px 11px;font-size:12.5px;font-weight:600;font-family:inherit;white-space:nowrap;cursor:pointer;}
+    .ha-convert-btn:hover{background:${C.primary};border-color:${C.primary};color:#fff;}
+    .ha-convert-btn:focus-visible{outline:2px solid ${C.primary};outline-offset:2px;}
     /* Row actions "⋯" button + its portalled menu (RowActionsMenu). */
     .ha-rowmenu-btn{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;padding:0;border-radius:8px;border:1px solid #E2E8F0;background:#fff;color:#475569;cursor:pointer;transition:.15s;}
     .ha-rowmenu-btn:hover,.ha-rowmenu-btn.is-open{border-color:#93C5FD;background:#EFF6FF;color:${C.primary};}
