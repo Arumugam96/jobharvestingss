@@ -315,6 +315,12 @@ export function getActiveLeads() {
   return request("/jobs/leads/active");
 }
 
+/** DELETE /jobs/leads/{leadId} — move an active lead back to My Workspace (the user who
+ * converted it, or an admin). Returns { id, job_id }. */
+export function revertActiveLead(leadId) {
+  return request(`/jobs/leads/${encodeURIComponent(leadId)}`, { method: "DELETE" });
+}
+
 /** DELETE /jobs/{id}/assign — release a job you assigned to yourself (403 for anyone else). */
 export function unassignJob(jobId) {
   return request(`/jobs/${encodeURIComponent(jobId)}/assign`, { method: "DELETE" });

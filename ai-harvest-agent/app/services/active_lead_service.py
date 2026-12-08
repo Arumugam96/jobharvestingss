@@ -3,7 +3,9 @@
 Converting needs job access (ensure_job_access: the assignee, anyone on an
 unassigned job, or an admin). A job converts once per tenant (409 on a repeat).
 The Active Leads list shows a user the leads they converted; admins see every
-lead in the tenant.
+lead in the tenant. Moving a lead back (revert_lead) deletes it — the job then
+shows in My Workspace again, since the workspace only hides jobs with a lead.
+Only the user who converted it, or an admin, may move it back.
 """
 from __future__ import annotations
 
@@ -31,7 +33,16 @@ def _poc_name(job: ScrapedJobORM | None) -> str:
     return (job.job_poster_name or "").strip() or (job.company_contact_name or "").strip()
 
 
-def lead_view(lead: ActiveLeadORM, job: ScrapedJobORM | None) -> dict[str, Any]:
+def _same_user(email: str | None, user: AuthenticatedUser) -> bool:
+    return bool(email) and email.lower() == (user.email or "").lower()
+
+
+def can_revert(lead: ActiveLeadORM, user: AuthenticatedUser) -> bool:
+    """Admins: any lead. Everyone else: only a lead they converted."""
+    return user.is_admin or _same_user(lead.converted_by_email, user)
+
+
+def lead_view(lead: ActiveLeadORM, job: ScrapedJobORM | None, user: AuthenticatedUser) -> dict[str, Any]:
     """API shape of one active lead (job fields are blank if the job row is gone)."""
     return {
         "id": lead.id,
@@ -45,6 +56,7 @@ def lead_view(lead: ActiveLeadORM, job: ScrapedJobORM | None) -> dict[str, Any]:
         "converted_by_email": lead.converted_by_email or "",
         "converted_by_name": lead.converted_by_name or display_name_from_email(lead.converted_by_email or ""),
         "created_at": lead.created_at.isoformat() if lead.created_at else None,
+        "can_revert": can_revert(lead, user),
     }
 
 
@@ -92,7 +104,7 @@ async def convert_job(db: AsyncSession, job_id: str, user: AuthenticatedUser,
         raise HTTPException(status_code=status.HTTP_409_CONFLICT,
                             detail="This job is already an active lead.") from None
     await db.refresh(lead)
-    return lead_view(lead, job)
+    return lead_view(lead, job, user)
 
 
 async def list_leads(db: AsyncSession, user: AuthenticatedUser) -> list[dict[str, Any]]:
@@ -108,4 +120,21 @@ async def list_leads(db: AsyncSession, user: AuthenticatedUser) -> list[dict[str
     if not user.is_admin:
         stmt = stmt.where(func.lower(ActiveLeadORM.converted_by_email) == (user.email or "").lower())
     rows = (await db.execute(stmt)).all()
-    return [lead_view(lead, job) for lead, job in rows]
+    return [lead_view(lead, job, user) for lead, job in rows]
+
+
+async def revert_lead(db: AsyncSession, lead_id: int, user: AuthenticatedUser) -> dict[str, Any]:
+    """Move a lead back to My Workspace by deleting it. 404 missing (or another
+    tenant's) lead, 403 when the caller neither converted it nor is an admin.
+    Returns ``{"id", "job_id"}`` of the removed lead."""
+    stmt = apply_tenant(select(ActiveLeadORM).where(ActiveLeadORM.id == lead_id), ActiveLeadORM.tenant_id)
+    lead = (await db.execute(stmt)).scalar_one_or_none()
+    if lead is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Active lead not found")
+    if not can_revert(lead, user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Only the user who converted this lead or an admin can move it back.")
+    removed = {"id": lead.id, "job_id": lead.job_id}
+    await db.delete(lead)
+    await db.commit()
+    return removed

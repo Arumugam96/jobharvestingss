@@ -5,6 +5,7 @@ Endpoints
 ─────────
 GET   /jobs/leads/active           — my active leads (admins: every lead), soonest due first
 POST  /jobs/{id}/convert-lead      — convert a job {demand_count, due_date}
+DELETE /jobs/leads/{lead_id}       — move a lead back to My Workspace (converter or admin)
 
 Converting honours the self-assignment lock (403 when the job is assigned to
 someone else; admins pass). Served under /jobs/, which nginx already proxies for
@@ -58,3 +59,17 @@ async def convert_job_to_lead(
     logger.info("job_converted_to_lead", job_id=job_id, user=current_user.email,
                 demand_count=body.demand_count, due_date=body.due_date.isoformat())
     return lead
+
+
+@router.delete("/jobs/leads/{lead_id}", status_code=status.HTTP_200_OK,
+               summary="Move an active lead back to My Workspace",
+               responses={403: {"description": "Not your lead"}, 404: {"description": "Lead not found"}})
+async def revert_active_lead(
+    lead_id: int,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> dict:
+    """Deletes the lead; the job shows in My Workspace again. Returns ``{"id", "job_id"}``."""
+    removed = await als.revert_lead(db, lead_id, current_user)
+    logger.info("active_lead_reverted", lead_id=lead_id, job_id=removed["job_id"], user=current_user.email)
+    return removed
