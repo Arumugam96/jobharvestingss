@@ -98,7 +98,9 @@ async def _context(recruiter_id: str | None, job_id: str | None) -> dict | None:
         job_phone = _clean(job.contact_number) if job else ""
 
         return {
-            "tenant_id": (rec.tenant_id if rec else job.tenant_id) or "internal",
+            # The job's tenant wins: harvest recruiter rows are shared and default to
+            # 'internal', so the recruiter's tenant would mis-own a client's request.
+            "tenant_id": (job.tenant_id if job else rec.tenant_id) or "internal",
             "name": (rec.person_name if rec else _clean(getattr(job, "job_poster_name", ""))) or "",
             "company": (rec.company_name if rec else _clean(getattr(job, "company", ""))) or "",
             "linkedin_url": linkedin_url,
