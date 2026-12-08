@@ -150,6 +150,7 @@ def _dedupe_targets(
         targets.append({
             "view": view,
             "job_id": job.id,
+            "run_pk": getattr(job, "run_id", None),   # harvest_runs.id — phone scoping
             # A company HR contact is not the poster recruiter — don't attribute the
             # send to that recruiter_id (keeps the dedup/already-sent check per job).
             "recruiter_id": None if is_company else recruiter_id,
@@ -293,9 +294,15 @@ async def _no_login_wait(since: datetime) -> bool:
 
 async def run_auto_outreach_after_harvest(
     job_rows: list[ScrapedJobORM], *, run_id: str, company_sizes: list[str] | None = None,
-    resdex_login_wait: bool = True,
+    resdex_login_wait: bool = True, phone_run_pk: str | None = None,
 ) -> dict:
     """Send an initial outreach email to every eligible recruiter in `job_rows`.
+
+    `phone_run_pk` scopes the post-send Apollo phone request (8 credits each): a phone
+    is requested only for a sent recruiter email whose job belongs to that harvest run
+    (``ScrapedJobORM.run_id``). Jobs from deferred-report runs and the catch-up /
+    manual sweeps are still emailed but never phone-enriched; None (the sweeps'
+    default) requests no phones at all.
 
     Gated by settings.outreach_auto_send_on_harvest — except that with RESDEX_ENABLED
     the Resdex candidate pass still runs (and stores) when sending is off. Never
@@ -615,9 +622,11 @@ async def run_auto_outreach_after_harvest(
                 else:
                     counts["failed"] += 1
 
-                if send_status == "sent" and not is_company:
-                    # Apollo phone for a contact we actually emailed (eligibility rules +
-                    # skip reasons live in outreach_phone_service). Never raises.
+                if (send_status == "sent" and not is_company and phone_run_pk
+                        and target.get("run_pk") == phone_run_pk):
+                    # Apollo phone for a contact we actually emailed, only for the
+                    # current run's jobs (eligibility rules + skip reasons live in
+                    # outreach_phone_service). Never raises.
                     await outreach_phone_service.request_phone_after_outreach(
                         recruiter_id=recruiter_id, job_id=job_id, to_email=email,
                     )

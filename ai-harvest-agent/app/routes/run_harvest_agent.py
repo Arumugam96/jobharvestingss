@@ -898,6 +898,8 @@ async def _run_harvest_background_impl(
             await run_auto_outreach_after_harvest(
                 run_rows + pending_rows, run_id=run_id,
                 company_sizes=config.filters.company_sizes,
+                # Apollo phones only for THIS run's jobs, not the deferred runs'.
+                phone_run_pk=run_pk,
             )
         except Exception as exc:
             log.exception("harvest_post_outreach_failed", error=str(exc))
