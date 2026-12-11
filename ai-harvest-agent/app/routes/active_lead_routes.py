@@ -6,6 +6,8 @@ Endpoints
 GET   /jobs/leads/active           — my active leads (admins: every lead), soonest due first
 POST  /jobs/{id}/convert-lead      — convert a job {demand_count, due_date}
 DELETE /jobs/leads/{lead_id}       — move a lead back to My Workspace (converter or admin)
+POST  /jobs/leads/{lead_id}/hold     — put a lead on hold {comment} (comment required)
+POST  /jobs/leads/{lead_id}/activate — make an on-hold lead active again
 
 Converting honours the self-assignment lock (403 when the job is assigned to
 someone else; admins pass). Served under /jobs/, which nginx already proxies for
@@ -32,6 +34,11 @@ router = APIRouter(tags=["Jobs & Leads"])
 class ConvertLeadRequest(BaseModel):
     demand_count: int = Field(..., ge=1, le=als.DEMAND_MAX, description="Positions the client wants filled.")
     due_date: date = Field(..., description="Delivery date (YYYY-MM-DD), today or later.")
+
+
+class HoldLeadRequest(BaseModel):
+    comment: str = Field(..., min_length=1, max_length=als.HOLD_COMMENT_MAX,
+                         description="Why the lead is on hold (required).")
 
 
 @router.get("/jobs/leads/active", status_code=status.HTTP_200_OK,
@@ -73,3 +80,32 @@ async def revert_active_lead(
     removed = await als.revert_lead(db, lead_id, current_user)
     logger.info("active_lead_reverted", lead_id=lead_id, job_id=removed["job_id"], user=current_user.email)
     return removed
+
+
+@router.post("/jobs/leads/{lead_id}/hold", status_code=status.HTTP_200_OK,
+             summary="Put an active lead on hold (comment required)",
+             responses={403: {"description": "Not your lead"}, 404: {"description": "Lead not found"},
+                        409: {"description": "Already on hold"}, 422: {"description": "Missing comment"}})
+async def hold_active_lead(
+    lead_id: int,
+    body: HoldLeadRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> dict:
+    lead = await als.hold_lead(db, lead_id, current_user, body.comment)
+    logger.info("active_lead_held", lead_id=lead_id, user=current_user.email)
+    return lead
+
+
+@router.post("/jobs/leads/{lead_id}/activate", status_code=status.HTTP_200_OK,
+             summary="Make an on-hold lead active again",
+             responses={403: {"description": "Not your lead"}, 404: {"description": "Lead not found"},
+                        409: {"description": "Already active"}})
+async def activate_active_lead(
+    lead_id: int,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> dict:
+    lead = await als.activate_lead(db, lead_id, current_user)
+    logger.info("active_lead_activated", lead_id=lead_id, user=current_user.email)
+    return lead

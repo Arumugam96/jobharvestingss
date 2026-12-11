@@ -9,7 +9,7 @@ Only the user who converted it, or an admin, may move it back.
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -25,6 +25,9 @@ from app.services.job_assignment_service import display_name_from_email, ensure_
 
 DEMAND_MAX = 10_000
 LIST_MAX = 1000
+HOLD_COMMENT_MAX = 2000
+STATUS_ACTIVE = "active"
+STATUS_HOLD = "hold"
 
 
 def _poc_name(job: ScrapedJobORM | None) -> str:
@@ -56,6 +59,10 @@ def lead_view(lead: ActiveLeadORM, job: ScrapedJobORM | None, user: Authenticate
         "converted_by_email": lead.converted_by_email or "",
         "converted_by_name": lead.converted_by_name or display_name_from_email(lead.converted_by_email or ""),
         "created_at": lead.created_at.isoformat() if lead.created_at else None,
+        "status": lead.status or STATUS_ACTIVE,
+        "hold_comment": lead.hold_comment or "",
+        "hold_by_name": lead.hold_by_name or display_name_from_email(lead.hold_by_email or ""),
+        "hold_at": lead.hold_at.isoformat() if lead.hold_at else None,
         "can_revert": can_revert(lead, user),
     }
 
@@ -138,3 +145,59 @@ async def revert_lead(db: AsyncSession, lead_id: int, user: AuthenticatedUser) -
     await db.delete(lead)
     await db.commit()
     return removed
+
+
+async def _editable_lead(db: AsyncSession, lead_id: int, user: AuthenticatedUser) -> ActiveLeadORM:
+    """The lead, if the caller converted it or is an admin (404 / 403 otherwise)."""
+    stmt = apply_tenant(select(ActiveLeadORM).where(ActiveLeadORM.id == lead_id), ActiveLeadORM.tenant_id)
+    lead = (await db.execute(stmt)).scalar_one_or_none()
+    if lead is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Active lead not found")
+    if not can_revert(lead, user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Only the user who converted this lead or an admin can change it.")
+    return lead
+
+
+async def _view_with_job(db: AsyncSession, lead: ActiveLeadORM, user: AuthenticatedUser) -> dict[str, Any]:
+    stmt = select(ScrapedJobORM).where(ScrapedJobORM.id == lead.job_id,
+                                       ScrapedJobORM.tenant_id == lead.tenant_id)
+    job = (await db.execute(stmt)).scalar_one_or_none()
+    return lead_view(lead, job, user)
+
+
+async def hold_lead(db: AsyncSession, lead_id: int, user: AuthenticatedUser, comment: str) -> dict[str, Any]:
+    """Put a lead on hold with a required comment (422 blank, 409 already on hold)."""
+    comment = (comment or "").strip()
+    if not comment:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail="A comment is required to put a lead on hold.")
+    if len(comment) > HOLD_COMMENT_MAX:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail=f"Comment must be {HOLD_COMMENT_MAX} characters or fewer.")
+    lead = await _editable_lead(db, lead_id, user)
+    if lead.status == STATUS_HOLD:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This lead is already on hold.")
+    lead.status = STATUS_HOLD
+    lead.hold_comment = comment
+    lead.hold_by_email = user.email or ""
+    lead.hold_by_name = display_name_from_email(user.email or "")
+    lead.hold_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(lead)
+    return await _view_with_job(db, lead, user)
+
+
+async def activate_lead(db: AsyncSession, lead_id: int, user: AuthenticatedUser) -> dict[str, Any]:
+    """Make an on-hold lead active again and clear its hold comment (409 if already active)."""
+    lead = await _editable_lead(db, lead_id, user)
+    if (lead.status or STATUS_ACTIVE) == STATUS_ACTIVE:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This lead is already active.")
+    lead.status = STATUS_ACTIVE
+    lead.hold_comment = None
+    lead.hold_by_email = None
+    lead.hold_by_name = None
+    lead.hold_at = None
+    await db.commit()
+    await db.refresh(lead)
+    return await _view_with_job(db, lead, user)

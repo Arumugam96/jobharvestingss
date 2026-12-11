@@ -321,6 +321,20 @@ export function revertActiveLead(leadId) {
   return request(`/jobs/leads/${encodeURIComponent(leadId)}`, { method: "DELETE" });
 }
 
+/** POST /jobs/leads/{leadId}/hold — put an active lead on hold; `comment` (why) is required.
+ * Returns the updated lead. */
+export function holdActiveLead(leadId, comment) {
+  return request(`/jobs/leads/${encodeURIComponent(leadId)}/hold`, {
+    method: "POST",
+    body: JSON.stringify({ comment }),
+  });
+}
+
+/** POST /jobs/leads/{leadId}/activate — make an on-hold lead active again. Returns the updated lead. */
+export function activateActiveLead(leadId) {
+  return request(`/jobs/leads/${encodeURIComponent(leadId)}/activate`, { method: "POST" });
+}
+
 /** DELETE /jobs/{id}/assign — release a job you assigned to yourself (403 for anyone else). */
 export function unassignJob(jobId) {
   return request(`/jobs/${encodeURIComponent(jobId)}/assign`, { method: "DELETE" });
