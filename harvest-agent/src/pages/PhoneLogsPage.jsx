@@ -1005,6 +1005,7 @@ export default function PhoneLogsPage() {
           <StatCard value={tileValue(summary.answered)} label="Answered" color="#047857"
             onClick={() => showCalls("answered")} active={callsAt("answered")} />
           <StatCard value={tileValue(summary.unanswered)} label="Unanswered" color="#DC2626"
+            sub={pending ? "" : "contacts not yet reached"}
             onClick={() => showCalls("unanswered")} active={callsAt("unanswered")} />
           {ownScope ? (
             // A real link to My Workspace: a plain click opens it here on the

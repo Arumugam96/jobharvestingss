@@ -2067,7 +2067,9 @@ async def list_logs(
     Jobs since deleted still list (outer join) and count as unassigned. `summary`'s
     call counts (total / answered / unanswered and `repeat_calls`) apply every filter
     except `status` — including `reminder` — so the answered / unanswered split stays
-    visible yet never counts calls the table cannot show.
+    visible yet never counts calls the table cannot show. `unanswered` (tile and
+    `status` filter alike) counts only calls still the latest on their number, i.e.
+    contacts not yet reached (_status_conds); `total` stays every call.
     `summary.assigned_jobs` (jobs currently self-assigned, called or not — assigned
     within `since` and, with `owner_id`, to that user), `called_assigned_jobs` (the
     subset of those with at least one non-cleared call, any time — same assignee and
@@ -2098,6 +2100,11 @@ async def list_logs(
     by_status = dict((await db.execute(scoped(
         select(PhoneCallLogORM.call_status, func.count(PhoneCallLogORM.id)), *rem
     ).group_by(PhoneCallLogORM.call_status))).all())
+    # Unanswered tile = contacts whose latest call is unanswered (same rows as the
+    # Unanswered filter), not every unanswered attempt.
+    unanswered = int((await db.execute(scoped(
+        select(func.count(PhoneCallLogORM.id)), *_status_conds("unanswered"), *rem,
+    ))).scalar_one() or 0)
     # The self-assigned card: an admin's follows the Assignee and Date filters like the
     # call cards; a business lead's is all-time (it opens My Workspace, which lists every
     # job assigned to them), and so is its "N called" line — the subset of those jobs
@@ -2114,10 +2121,10 @@ async def list_logs(
         db, assignee_email, assigned_since, until=assigned_until, called=True)
     total_phones = (None if own_email is not None
                     else await count_unique_phones(db, since=since, until=until))
-    answered, unanswered = int(by_status.get("answered", 0)), int(by_status.get("unanswered", 0))
+    answered = int(by_status.get("answered", 0))
+    total_calls = answered + int(by_status.get("unanswered", 0))
 
-    row_conds = [PhoneCallLogORM.call_status == status] if status in CALL_STATUSES else []
-    row_conds += rem
+    row_conds = _status_conds(status) + rem
     total = (await db.execute(scoped(
         select(func.count(PhoneCallLogORM.id)), *row_conds))).scalar_one()
     page = max(1, int(page))
@@ -2141,7 +2148,7 @@ async def list_logs(
         "total": int(total or 0),
         "page": page,
         "page_size": page_size,
-        "summary": {"total": answered + unanswered, "answered": answered,
+        "summary": {"total": total_calls, "answered": answered,
                     "unanswered": unanswered, "assigned_jobs": assigned_jobs,
                     "called_assigned_jobs": int(called_assigned_jobs or 0),
                     "total_phones": total_phones, "repeat_calls": repeat_calls},
@@ -2175,6 +2182,32 @@ def _log_filter_conds(*, owner_id: str | None = None, since: datetime | None = N
             PhoneCallLogORM.contact_name, PhoneCallLogORM.remarks,
         ))))
     return conds
+
+
+def _latest_on_number_cond():
+    """SQL: the call is the newest non-cleared call to its number (phone key) in its
+    tenant — newest by id, as list_contacts' `latest`. A call with no usable number
+    (empty key) is its own contact, so it always qualifies. The Unanswered filter and
+    tile use it: a number later answered (by anyone, on any job) is no longer
+    unanswered, so its earlier unanswered attempts drop out."""
+    L, Newer = PhoneCallLogORM, aliased(PhoneCallLogORM)
+    k = phone_key_sql()
+    newer = select(Newer.id).where(
+        Newer.tenant_id == L.tenant_id, Newer.cleared_at.is_(None), Newer.id > L.id,
+        phone_key_sql(Newer.phone) == k,
+    )
+    return or_(k == "", ~exists(newer))
+
+
+def _status_conds(status: str) -> list:
+    """The Phone logs Status filter: `answered` keeps every answered call; `unanswered`
+    keeps only calls that are unanswered AND still the latest on their number (one row
+    per contact not yet reached — see _latest_on_number_cond)."""
+    if status == "unanswered":
+        return [PhoneCallLogORM.call_status == "unanswered", _latest_on_number_cond()]
+    if status in CALL_STATUSES:
+        return [PhoneCallLogORM.call_status == status]
+    return []
 
 
 def _revisit_due_cond(L, now: datetime):
@@ -2219,11 +2252,10 @@ async def list_contacts(
     k = phone_key_sql()
     conds = _log_filter_conds(owner_id=owner_id, since=since, until=until,
                               assignment=assignment, q=q)
-    if status in CALL_STATUSES:
-        conds.append(L.call_status == status)
+    conds += _status_conds(status)
     if reminder in REMINDER_STATES:
         conds.append(_reminder_cond(reminder, now))
-    keys = apply_tenant(_log_joins(select(k)).where(*conds), L.tenant_id)
+    keys =apply_tenant(_log_joins(select(k)).where(*conds), L.tenant_id)
     agg = apply_tenant(
         select(k.label("k"), func.count(L.id).label("calls"),
                func.count(func.distinct(L.job_id)).label("jobs"),
