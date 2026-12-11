@@ -46,6 +46,25 @@ _OPENROUTER_TIMEOUT_S = 90.0
 # prompt isn't silently truncated by a smaller server default; keep it matched to the
 # Ollama host's OLLAMA_CONTEXT_LENGTH so the model stays loaded at one size.
 _LOCAL_NUM_CTX = 16384
+# Anti-loop sampling for small local models (gemma4:e4b). Greedy decoding under
+# format=json can lock into an endless whitespace / repeated-item loop, which Ollama
+# aborts with HTTP 500 "token repeat limit reached". A mild repeat penalty, a small
+# non-zero temperature and an output cap keep generation from running away.
+_LOCAL_REPEAT_PENALTY = 1.15
+_LOCAL_JSON_TEMPERATURE = 0.1
+_LOCAL_NUM_PREDICT = 2048
+# One extra attempt with stronger sampling when Ollama aborts a looping prediction.
+_LOCAL_LOOP_RETRY_TEMPERATURE = 0.4
+_LOCAL_LOOP_RETRY_REPEAT_PENALTY = 1.3
+_OLLAMA_REPEAT_LIMIT_MARKER = "token repeat limit"
+
+
+def _is_repeat_limit_abort(response: httpx.Response) -> bool:
+    """True when Ollama aborted the prediction because the model looped (HTTP 500)."""
+    return (
+        response.status_code == 500
+        and _OLLAMA_REPEAT_LIMIT_MARKER in response.text.lower()
+    )
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 # Tracks tenacity's attempt count for the retry-decorated call made by the
@@ -548,6 +567,11 @@ class LLMService:
             f"may be shut down. Contact the admin team."
         )
 
+    async def _post_local(self, url: str, payload: dict[str, Any]) -> httpx.Response:
+        """POST one generate request to Ollama (status is checked by the caller)."""
+        async with httpx.AsyncClient(timeout=_LOCAL_LLM_TIMEOUT_S) as client:
+            return await client.post(url, json=payload)
+
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=10),
@@ -575,8 +599,13 @@ class LLMService:
                 self._local_llm_unavailable_msg(model, url, "already unavailable this run")
             )
 
-        # num_ctx pins the context window so a large extraction prompt 
-        options: dict[str, Any] = {"num_ctx": _LOCAL_NUM_CTX}
+        # num_ctx pins the context window so a large extraction prompt isn't truncated;
+        # repeat_penalty / num_predict guard against runaway repetition loops.
+        options: dict[str, Any] = {
+            "num_ctx": _LOCAL_NUM_CTX,
+            "repeat_penalty": _LOCAL_REPEAT_PENALTY,
+            "num_predict": _LOCAL_NUM_PREDICT,
+        }
         payload: dict[str, Any] = {
             "model": model,
             "prompt": prompt,
@@ -585,14 +614,32 @@ class LLMService:
         }
         if json_mode:
             payload["format"] = "json"
-            options["temperature"] = 0
+            options["temperature"] = _LOCAL_JSON_TEMPERATURE
         if system:
             payload["system"] = system
 
         logger.info("local_llm_request_started", model=model, prompt_chars=len(prompt))
         try:
-            async with httpx.AsyncClient(timeout=_LOCAL_LLM_TIMEOUT_S) as client:
-                response = await client.post(url, json=payload)
+            response = await self._post_local(url, payload)
+            if _is_repeat_limit_abort(response):
+                # The model looped on this prompt — the server is healthy. Retry once
+                # with stronger anti-repetition sampling before giving up on it.
+                logger.warning(
+                    "local_llm_repeat_loop_retry", model=model, prompt_chars=len(prompt),
+                )
+                options["temperature"] = _LOCAL_LOOP_RETRY_TEMPERATURE
+                options["repeat_penalty"] = _LOCAL_LOOP_RETRY_REPEAT_PENALTY
+                response = await self._post_local(url, payload)
+                if _is_repeat_limit_abort(response):
+                    # Still looping: fail over to the next provider for THIS prompt
+                    # only. Do not trip the circuit breaker — later calls are fine.
+                    logger.error(
+                        "local_llm_repeat_loop_aborted", model=model, prompt_chars=len(prompt),
+                    )
+                    raise LLMUnavailableError(
+                        f"Local LLM '{model}' got stuck in a repetition loop on this prompt "
+                        f"(token repeat limit reached)"
+                    )
             response.raise_for_status()
         except httpx.ConnectError as exc:
             self._local_llm_down = True
