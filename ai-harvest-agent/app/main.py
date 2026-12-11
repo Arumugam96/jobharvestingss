@@ -540,6 +540,28 @@ def _ensure_roles(sync_conn) -> None:
         logger.info("users_role_fk_added")
 
 
+def _ensure_active_leads_columns(sync_conn) -> None:
+    """One-time, idempotent ADD COLUMN backfill for the pre-existing active_leads
+    table: hold/active status plus the mandatory hold comment (who and when).
+    Mirrors the other _ensure_* helpers and alembic 0045."""
+    inspector = sa_inspect(sync_conn)
+    if "active_leads" not in inspector.get_table_names():
+        return  # brand-new DB — create_all already made this table with the columns
+    existing_cols = {c["name"] for c in inspector.get_columns("active_leads")}
+    ts_type = "TIMESTAMPTZ" if sync_conn.dialect.name == "postgresql" else "TIMESTAMP"
+    pending = [
+        ("status",        "ALTER TABLE active_leads ADD COLUMN status VARCHAR(10) NOT NULL DEFAULT 'active'"),
+        ("hold_comment",  "ALTER TABLE active_leads ADD COLUMN hold_comment TEXT"),
+        ("hold_by_email", "ALTER TABLE active_leads ADD COLUMN hold_by_email VARCHAR(255)"),
+        ("hold_by_name",  "ALTER TABLE active_leads ADD COLUMN hold_by_name VARCHAR(255)"),
+        ("hold_at",       f"ALTER TABLE active_leads ADD COLUMN hold_at {ts_type}"),
+    ]
+    for name, ddl in pending:
+        if name not in existing_cols:
+            sync_conn.execute(sa_text(ddl))
+            logger.info("active_leads_column_added", column=name)
+
+
 def _ensure_resdex_searches_columns(sync_conn) -> None:
     """One-time, idempotent ADD COLUMN backfill for the pre-existing resdex_searches
     table: `contact_source` — the origin of the outreach contact that triggered the
@@ -873,6 +895,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         # resdex_searches gained contact_source (origin of the contact that
         # triggered the search) — same idempotent ADD COLUMN treatment.
         await conn.run_sync(_ensure_resdex_searches_columns)
+        # active_leads gained hold/active status + hold comment — same treatment.
+        await conn.run_sync(_ensure_active_leads_columns)
         # phone_call_logs gained call_outcome + outcome_details + proof (the
         # call-log popup) — same idempotent ADD COLUMN treatment.
         await conn.run_sync(_ensure_phone_call_logs_columns)

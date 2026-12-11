@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
-from sqlalchemy import Date, DateTime, Integer, String, UniqueConstraint, func
+from sqlalchemy import Date, DateTime, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.harvest import Base  # shared metadata — one create_all() for all tables
@@ -35,5 +35,12 @@ class ActiveLeadORM(Base):
     due_date: Mapped[date] = mapped_column(Date, nullable=False)
     converted_by_email: Mapped[str] = mapped_column(String(255), nullable=False, default="", index=True)
     converted_by_name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    # "active" or "hold". Putting a lead on hold needs a comment (why); making it
+    # active again clears the hold fields.
+    status: Mapped[str] = mapped_column(String(10), nullable=False, default="active", server_default="active")
+    hold_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    hold_by_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    hold_by_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    hold_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
