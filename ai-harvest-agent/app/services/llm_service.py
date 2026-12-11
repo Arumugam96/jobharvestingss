@@ -45,7 +45,7 @@ _OPENROUTER_TIMEOUT_S = 90.0
 # Context window sent with every local Ollama request. Pinned so a large extraction
 # prompt isn't silently truncated by a smaller server default; keep it matched to the
 # Ollama host's OLLAMA_CONTEXT_LENGTH so the model stays loaded at one size.
-_LOCAL_NUM_CTX = 8192
+_LOCAL_NUM_CTX = 16384
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 # Tracks tenacity's attempt count for the retry-decorated call made by the
