@@ -236,6 +236,107 @@ async def _request(
     return REQUESTED if ps == apollo_phone_service.PS_PENDING else (ps.lower() or ERROR)
 
 
+async def _sweep_candidates(limit: int) -> list[dict]:
+    """Backlog for run_outreach_phone_sweep: contacts that got a SENT initial outreach
+    email — the trigger the harvest uses — newest send first, one per contact
+    (recruiter, else job).
+
+    Mirrors the harvest's exclusions up front: company/HR sends are skipped (the auto
+    flow never requests those — they carry no recruiter and went to an address other
+    than the job's own email), and so is any contact that already has an Apollo phone
+    request of ANY status for its recruiter / job. That last rule keeps the sweep
+    once-only: the harvest asks once per initial send, so re-running the sweep must not
+    pay again for a contact Apollo already answered with no phone. Every other check
+    (reveal flag, webhook, LinkedIn URL, phone already known, budget) stays in
+    request_phone."""
+    from sqlalchemy import and_, exists, func
+
+    from app.models.outreach import EmailOutreachORM
+
+    O, J, P = EmailOutreachORM, ScrapedJobORM, ApolloPhoneRequestORM
+    job_email = func.lower(func.coalesce(J.email_id, ""))
+    recruiter_send = or_(
+        O.recruiter_id.is_not(None),
+        and_(job_email != "", job_email == func.lower(O.to_email)),
+    )
+    prior_request = exists(select(P.id).where(or_(
+        and_(O.recruiter_id.is_not(None), P.recruiter_id == O.recruiter_id),
+        and_(O.job_id.is_not(None), P.scraped_job_id == O.job_id),
+    )))
+
+    async def _q(db) -> list[dict]:
+        """DB-session body for ``_sweep_candidates``; runs inside ``db_read``."""
+        rows = (await db.execute(
+            select(O.recruiter_id, O.job_id, O.to_email, O.tenant_id)
+            .outerjoin(J, J.id == O.job_id)
+            .where(O.status == "sent", O.outreach_kind == "initial",
+                   recruiter_send, ~prior_request)
+            .order_by(func.coalesce(O.sent_at, O.created_at).desc())
+        )).all()
+        out: list[dict] = []
+        seen: set[str] = set()
+        for r in rows:
+            key = f"r:{r.recruiter_id}" if r.recruiter_id else f"j:{r.job_id}"
+            if key in seen or not (r.recruiter_id or r.job_id):
+                continue
+            seen.add(key)
+            out.append({"recruiter_id": r.recruiter_id, "job_id": r.job_id,
+                        "to_email": r.to_email or "", "tenant_id": r.tenant_id or "internal"})
+            if len(out) >= limit:
+                break
+        return out
+    return await db_read(_q) or []
+
+
+async def run_outreach_phone_sweep(limit: int = 100) -> dict[str, int]:
+    """Request Apollo phones for already-emailed contacts — the harvest's after-outreach
+    phone step (request_phone_after_outreach) applied to past sends, for the manual
+    maintenance script (scripts/reenrich_and_apollo.py --with-phones).
+
+    At most ``limit`` requests' worth of candidates (see _sweep_candidates). Spends
+    Apollo credits (phone_cost() each, charged on delivery) through the same gates as
+    the harvest; stops at the first budget refusal. Returns counts:
+    {candidates, requested, disabled, no_linkedin, already_has_phone, budget, error,
+    other}. Never raises."""
+    from app.core.tenant_context import get_current_tenant_id, set_current_tenant
+
+    counts = {"candidates": 0, REQUESTED: 0, DISABLED: 0, NO_LINKEDIN: 0,
+              ALREADY_HAS_PHONE: 0, BUDGET: 0, ERROR: 0, "other": 0}
+    settings = get_settings()
+    if not settings.apollo_reveal_phone or not settings.apollo_api_key:
+        logger.warning("apollo_outreach_phone_sweep_disabled")
+        counts[DISABLED] = 1
+        return counts
+    try:
+        cands = await _sweep_candidates(max(0, int(limit)))
+    except Exception as exc:
+        logger.warning("apollo_outreach_phone_sweep_list_failed", error=str(exc))
+        return counts
+    counts["candidates"] = len(cands)
+
+    from app.services.apollo_client import ApolloClient
+
+    client = ApolloClient(settings, purpose="enrichment")
+    prev_tenant = get_current_tenant_id()
+    try:
+        for c in cands:
+            set_current_tenant(c["tenant_id"])
+            reason = await request_phone_after_outreach(
+                recruiter_id=c["recruiter_id"], job_id=c["job_id"],
+                to_email=c["to_email"], client=client,
+            )
+            counts[reason if reason in counts else "other"] += 1
+            if reason == DISABLED:  # no webhook — every later row would skip too
+                break
+            if reason == BUDGET:  # the daily cap is spent — the rest wait for tomorrow
+                logger.info("apollo_outreach_phone_sweep_budget_reached", **c)
+                break
+    finally:
+        set_current_tenant(prev_tenant)
+    logger.info("apollo_outreach_phone_sweep_done", **counts)
+    return counts
+
+
 def schedule_phone_after_outreach(**kwargs) -> None:
     """Fire-and-forget ``request_phone_after_outreach`` (for the manual send route, so
     the Apollo round-trip never delays or fails the HTTP response)."""

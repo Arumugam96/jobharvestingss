@@ -27,6 +27,15 @@ What it does (three phases, in order)
               the end-of-harvest auto-outreach flow (same dedup/suppression/
               idempotency guards). GATED by OUTREACH_AUTO_SEND_ON_HARVEST — a no-op
               when that's off — and never re-contacts an already-emailed recruiter.
+              It does NOT request phones itself (that's phase 4).
+    Phase 4 — run_outreach_phone_sweep(): OFF unless --with-phones. The harvest's
+              after-outreach Apollo phone step, applied to past sends: every contact
+              that got a SENT initial outreach email (company/HR sends excluded, as in
+              the harvest) and has never had an Apollo phone request, newest first, at
+              most --phone-limit (default 100). Same gates as the harvest
+              (APOLLO_REVEAL_PHONE + APOLLO_WEBHOOK_URL, LinkedIn URL, no phone yet,
+              enrichment budget incl. outstanding phones). Phones cost ~8 credits each,
+              charged when Apollo delivers them to the phone webhook.
 
 Usage
 ─────
@@ -42,6 +51,9 @@ Usage
 
     # Recover the latest run's jobs first (e.g. the newest 83), no Apollo/emails:
     python scripts/reenrich_and_apollo.py --newest-first --reenrich-limit 83 --skip-outreach
+
+    # Only request Apollo phones for already-emailed contacts (SPENDS CREDITS):
+    python scripts/reenrich_and_apollo.py --skip-reenrich --skip-outreach --with-phones --phone-limit 25
 
     # Cap work / sends, and see per-task debug logs:
     python scripts/reenrich_and_apollo.py --reenrich-limit 100 --outreach-limit 50 --verbose
@@ -62,6 +74,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.core.logging_config import configure_logging
 from app.models.recruiter import RecruiterORM  # noqa: F401  — register the mapper so ScrapedJobORM.recruiter resolves
+from app.services.outreach_phone_service import run_outreach_phone_sweep
 from app.services.outreach_sweep_service import run_outreach_sweep
 from app.services.recruiter_apollo_sweep import run_apollo_recruiter_sweep
 from app.services.reenrichment_service import run_reenrichment_sweep
@@ -118,6 +131,25 @@ async def _run(args: argparse.Namespace) -> None:
     else:
         print("== Phase 3: skipped (--skip-outreach) ==")
 
+    if args.with_phones:
+        print(f"== Phase 4: Apollo phones for emailed contacts (never-requested only, limit {args.phone_limit}) ==")
+        phones = await run_outreach_phone_sweep(limit=args.phone_limit)
+        if phones["disabled"]:
+            print("  note: phone reveal is off -- set APOLLO_REVEAL_PHONE=true and APOLLO_WEBHOOK_URL.")
+        else:
+            print(
+                f"  candidates={phones['candidates']}  requested={phones['requested']}  "
+                f"budget_stop={phones['budget']}  error={phones['error']}"
+            )
+            print(
+                f"  skipped: no_linkedin={phones['no_linkedin']}  "
+                f"already_has_phone={phones['already_has_phone']}  other={phones['other']}"
+            )
+            if phones["requested"]:
+                print("  note: phones arrive asynchronously via the Apollo phone webhook.")
+    else:
+        print("== Phase 4: skipped (phones off — pass --with-phones to spend credits) ==")
+
     print("Done.")
 
 
@@ -160,6 +192,15 @@ def main() -> None:
     parser.add_argument(
         "--skip-outreach", action="store_true",
         help="Skip phase 3 (auto-outreach emails to enriched recruiters).",
+    )
+    parser.add_argument(
+        "--with-phones", action="store_true",
+        help="Run phase 4 (Apollo phone requests for already-emailed contacts — SPENDS "
+             "CREDITS, ~8 per phone). Off by default.",
+    )
+    parser.add_argument(
+        "--phone-limit", type=int, default=100,
+        help="Max contacts to request phones for with --with-phones (default: 100).",
     )
     parser.add_argument("--verbose", action="store_true", help="Show per-task DEBUG logs.")
     args = parser.parse_args()

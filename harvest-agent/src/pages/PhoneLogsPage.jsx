@@ -13,6 +13,7 @@ import { downloadCsv, downloadJson, saveBlob, fetchAllPages } from "../lib/csv";
 import { getCached, setCached } from "../lib/pageCache";
 import { linkProps, rowNav, OpenInNewTab } from "../lib/openLink";
 import LogCallShield from "../components/LogCallShield";
+import { SOURCE_ORDER } from "../lib/jobsData";
 
 /* Phone logs (admins + Business Leads): admins see every call logged in
  * the tenant, including jobs self-assigned by someone else, and can narrow it to one
@@ -44,10 +45,12 @@ const STATUS_OPTIONS = [
   { value: "answered", label: "Answered" },
   { value: "unanswered", label: "Unanswered" },
 ];
-const ASSIGNMENT_OPTIONS = [
-  { value: "", label: "All jobs" },
-  { value: "assigned", label: "Self-assigned" },
-  { value: "unassigned", label: "Unassigned" },
+// The called job's source: the Harvested jobs Source filter's list (SOURCE_ORDER) minus
+// Dice and Demand. The backend applies GET /jobs' own source predicate.
+const HIDDEN_SOURCES = ["Dice", "Demand"];
+const SOURCE_OPTIONS = [
+  { value: "", label: "All sources" },
+  ...SOURCE_ORDER.filter((s) => !HIDDEN_SOURCES.includes(s)).map((s) => ({ value: s, label: s })),
 ];
 /* Date range: `from` / `to` are LOCAL calendar days ("YYYY-MM-DD", both inclusive; ""
  * = open end). The API gets them as date_from / date_to + tz_offset_min, so every view,
@@ -588,16 +591,18 @@ function usePagedFetch(fetcher, params, reloadKey, errorText) {
 
 /** "Total contacts" drill-down: one row per DISTINCT job poster / company HR / recruiter
  *  number held (its newest job entry shown); `occurrences` = how many places hold it.
- *  `range` (the page's date range) keeps numbers added within it, like the tile. */
-function PhonesPanel({ range, reloadKey, exportRef, onLogged }) {
+ *  `range` (the page's date range) keeps numbers added within it, like the tile.
+ *  `scope` = the page's other filters ({ assignee, job_source, status, reminder }) and
+ *  `initialQuery` its search, so the rows match the tile; `scopeText` describes them. */
+function PhonesPanel({ range, scope, scopeText, initialQuery = "", reloadKey, exportRef, onLogged }) {
   const [source, setSource] = useState("");
   const [page, setPage] = useState(1);
-  const [query, setQuery, q] = useDebouncedSearch(() => setPage(1));
-  const rangeKey = `${range.from}|${range.to}`;
-  useEffect(() => { setPage(1); }, [rangeKey]);
+  const [query, setQuery, q] = useDebouncedSearch(() => setPage(1), initialQuery);
+  const scopeKey = `${range.from}|${range.to}|${JSON.stringify(scope)}`;
+  useEffect(() => { setPage(1); }, [scopeKey]);
   const dates = rangeParams(range);
   const { data, loading, error } = usePagedFetch(
-    getPhoneInventory, { source, q, ...dates, page, page_size: PAGE_SIZE }, reloadKey, "Couldn't load phone numbers.");
+    getPhoneInventory, { source, q, ...dates, ...scope, page, page_size: PAGE_SIZE }, reloadKey, "Couldn't load phone numbers.");
   const items = data?.items || [];
   const by = data?.by_source || {};
   const sourceOptions = [
@@ -605,7 +610,7 @@ function PhonesPanel({ range, reloadKey, exportRef, onLogged }) {
     ...Object.entries(PHONE_SOURCES).map(([value, s]) => ({ value, label: `${s.label} (${by[value] ?? 0})` })),
   ];
   exportRef.current = async () => {
-    const all = await fetchAllPages(getPhoneInventory, { source, q, ...dates });
+    const all = await fetchAllPages(getPhoneInventory, { source, q, ...dates, ...scope });
     return {
       name: `phone-contacts${source ? `-${source}` : ""}-${rangeSlug(range)}`, sheet: "Contacts",
       head: ["Phone", "Source", "Name", "Job title", "Company", "Added", "Appears in"],
@@ -619,7 +624,7 @@ function PhonesPanel({ range, reloadKey, exportRef, onLogged }) {
       <div className="ha-card ha-filterbar" style={{ padding: "11px 14px", gridTemplateColumns: "repeat(2, minmax(0, 1fr))" }}>
         <Select label="Source" value={source} onChange={(v) => { setSource(v); setPage(1); }} options={sourceOptions} />
         <SearchBox value={query} onChange={setQuery} placeholder="Search number, name, company, job…" label="Search phone numbers" />
-        <div style={{ ...SUBLINE, gridColumn: "1 / -1" }}>Numbers added: {rangeLabel(range)}.</div>
+        <div style={{ ...SUBLINE, gridColumn: "1 / -1" }}>Numbers added: {rangeLabel(range)}.{scopeText ? ` Filters: ${scopeText}.` : ""}</div>
       </div>
       <div className="ha-card" style={{ overflow: "hidden" }}>
         <div className="ha-table-scroll">
@@ -758,7 +763,7 @@ function AssignedJobsPanel({ range, assignee, reloadKey, exportRef, onLogged }) 
   );
 }
 
-const DEFAULT_FILTERS = { status: "", assignment: "", reminder: "", from: "", to: "", assignee: "" };
+const DEFAULT_FILTERS = { status: "", source: "", reminder: "", from: "", to: "", assignee: "" };
 const SAVED_VIEW_KEY = "phoneLogs.savedView";
 // The stat tiles and the list on screen re-fetch quietly this often while the tab is
 // visible (and right away when it becomes visible again), so they stay current.
@@ -784,7 +789,7 @@ function loadSavedView() {
 }
 
 /**
- * Phone logs page: summary tiles, status / assignment / reminder / date (+ assignee, admins
+ * Phone logs page: summary tiles, status / source / reminder / date (+ assignee, admins
  * only) filters, a debounced search box and a paged table of logged calls — every call in
  * the tenant for admins, only their own for a Business Lead. Clicking a tile switches
  * the table: call tiles → the call log at that status, "Total phones" → every number held,
@@ -807,7 +812,7 @@ export default function PhoneLogsPage() {
   // The date range goes out as date_from / date_to (+ tz offset), not as from / to.
   const range = { from: filters.from, to: filters.to };
   const logParams = {
-    status: filters.status, assignment: filters.assignment, reminder: filters.reminder,
+    status: filters.status, source: filters.source || "", reminder: filters.reminder,
     assignee: isAdmin ? filters.assignee : "", ...rangeParams(range),
   };
   const requestParams = { ...logParams, q, page, page_size: PAGE_SIZE };
@@ -1033,7 +1038,15 @@ export default function PhoneLogsPage() {
             <DateRangeFilter from={filters.from} to={filters.to} onChange={setRange} />
           </div>
         )}
-        {!ownScope && view === "phones" && <PhonesPanel range={range} reloadKey={reloadKey} exportRef={exportRef} onLogged={() => setReloadKey((k) => k + 1)} />}
+        {!ownScope && view === "phones" && <PhonesPanel range={range} reloadKey={reloadKey} exportRef={exportRef} onLogged={() => setReloadKey((k) => k + 1)}
+          scope={{ assignee: logParams.assignee || "", job_source: logParams.source || "", status: logParams.status || "", reminder: logParams.reminder || "" }}
+          scopeText={[
+            assignee && logParams.assignee && `assigned to ${assignee.name || assignee.email}`,
+            logParams.source && `source ${logParams.source}`,
+            logParams.status && STATUS_OPTIONS.find((o) => o.value === logParams.status)?.label.toLowerCase(),
+            logParams.reminder && `reminder ${REMINDER_OPTIONS.find((o) => o.value === logParams.reminder)?.label.toLowerCase()}`,
+          ].filter(Boolean).join(", ")}
+          initialQuery={q} />}
         {!ownScope && view === "assigned" && <AssignedJobsPanel range={range} assignee={filters.assignee} reloadKey={reloadKey} exportRef={exportRef} onLogged={() => setReloadKey((k) => k + 1)} />}
 
         {(view === "calls" || ownScope) && (
@@ -1042,7 +1055,7 @@ export default function PhoneLogsPage() {
             {/* The date range field spans two columns (preset + From / To). */}
             <div className="ha-card ha-filterbar" style={{ padding: "11px 14px", gridTemplateColumns: `repeat(${(isAdmin ? 6 : 5) + (mode === "contacts" ? 1 : 0)}, minmax(0, 1fr))` }}>
               <Select label="Status" value={filters.status} onChange={(v) => setFilter("status", v)} options={STATUS_OPTIONS} />
-              <Select label="Assignment" value={filters.assignment} onChange={(v) => setFilter("assignment", v)} options={ASSIGNMENT_OPTIONS} />
+              <Select label="Source" value={filters.source || ""} onChange={(v) => setFilter("source", v)} options={SOURCE_OPTIONS} />
               <Select label="Reminder" value={filters.reminder} onChange={(v) => setFilter("reminder", v)} options={REMINDER_OPTIONS} />
               <DateRangeFilter from={filters.from} to={filters.to} onChange={setRange} />
               {isAdmin && <AssigneeFilter value={assignee} onChange={pickAssignee} />}

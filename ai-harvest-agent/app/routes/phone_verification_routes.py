@@ -362,6 +362,9 @@ def logs_owner_scope(user: AuthenticatedUser, assignee: str) -> tuple[str | None
 async def phone_call_logs(
     status_filter: str = Query(default="", alias="status", pattern="^(|answered|unanswered)$"),
     assignment: str = Query(default="", pattern="^(|assigned|unassigned)$"),
+    source: str = Query(default="", max_length=40,
+                        description="Only calls on jobs from this source (LinkedIn, Naukri, "
+                                    "LinkedIn Feed…; case-insensitive)."),
     reminder: str = Query(
         default="", pattern="^(|none|scheduled|delivered|dismissed|called_again|cancelled)$"),
     days: int = Query(default=0, ge=0, le=3650, description="Only calls from the last N days; 0 = all."),
@@ -382,13 +385,13 @@ async def phone_call_logs(
     Admins get every call in the tenant (optionally only those owned by `assignee`);
     business leads get only the calls they own (`scope: "own"`) — 403 if they pass another
     user's `assignee`. Filters: `status` (answered/unanswered), `assignment`
-    (assigned/unassigned), `reminder` (a REMINDER_STATES value), the date range
+    (assigned/unassigned), `source` (the job's source), `reminder` (a REMINDER_STATES value), the date range
     (`date_from` / `date_to` local days, or `days`; see date_window) and free-text `q`.
     Every `summary` tile follows the date range. Other roles get 403.
     """
     owner_id, own_email = logs_owner_scope(current_user, assignee)
     since, until = date_window(days, date_from, date_to, tz_offset_min)
-    return await pvs.list_logs(db, status=status_filter, assignment=assignment,
+    return await pvs.list_logs(db, status=status_filter, assignment=assignment, source=source,
                                reminder=reminder, q=q, since=since, until=until, page=page,
                                page_size=page_size, owner_id=owner_id, own_email=own_email,
                                viewer=current_user)
@@ -399,6 +402,9 @@ async def phone_call_logs(
 async def phone_log_contacts(
     status_filter: str = Query(default="", alias="status", pattern="^(|answered|unanswered)$"),
     assignment: str = Query(default="", pattern="^(|assigned|unassigned)$"),
+    source: str = Query(default="", max_length=40,
+                        description="Only calls on jobs from this source (LinkedIn, Naukri, "
+                                    "LinkedIn Feed…; case-insensitive)."),
     reminder: str = Query(
         default="", pattern="^(|none|scheduled|delivered|dismissed|called_again|cancelled)$"),
     days: int = Query(default=0, ge=0, le=3650),
@@ -429,7 +435,8 @@ async def phone_log_contacts(
     owner_id, own_email = logs_owner_scope(current_user, assignee)
     since, until = date_window(days, date_from, date_to, tz_offset_min)
     return await pvs.list_contacts(
-        db, status=status_filter, assignment=assignment, reminder=reminder, q=q, since=since,
+        db, status=status_filter, assignment=assignment, source=source, reminder=reminder,
+        q=q, since=since,
         until=until,
         outcome=(outcome or "").strip().lower(), revisit_due=revisit_due, page=page,
         page_size=page_size, owner_id=owner_id, own_email=own_email,
@@ -508,17 +515,34 @@ async def phone_inventory_list(
     date_from: str = Query(default="", pattern=_DAY_PATTERN, description=_DATE_FROM_DESC),
     date_to: str = Query(default="", pattern=_DAY_PATTERN, description=_DATE_TO_DESC),
     tz_offset_min: int = Query(default=0, description=_TZ_DESC),
+    assignee: str = Query(default="", max_length=36,
+                          description="Only numbers on jobs assigned to this user id."),
+    job_source: str = Query(default="", max_length=40,
+                            description="Only numbers on jobs from this source (LinkedIn, "
+                                        "Naukri, LinkedIn Feed…; case-insensitive)."),
+    status_filter: str = Query(default="", alias="status", pattern="^(|answered|unanswered)$",
+                               description="answered: numbers with an answered call; "
+                                           "unanswered: numbers whose latest call is unanswered."),
+    reminder: str = Query(
+        default="", pattern="^(|none|scheduled|delivered|dismissed|called_again|cancelled)$",
+        description="Only numbers with a call in this reminder state."),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     current_user: AuthenticatedUser = Depends(require_admin),
     db: AsyncSession = Depends(get_db_session),
 ) -> dict:
     """The Phone logs "Total contacts" drill-down: job poster, company HR and recruiter
-    numbers (see phone_verification_service.phone_inventory), paginated. The date range
-    keeps numbers added within it — the same scope as the tile. Admins only."""
+    numbers (see phone_verification_service.phone_inventory), paginated. The date range,
+    `assignee`, `job_source`, `status`, `reminder` and `q` give the tile's exact scope
+    (GET /phone-verifications/logs summary.total_phones); `source` (job / company /
+    recruiter field) narrows only the rows. Admins only."""
+    # Direct (non-HTTP) calls get the Query() default objects, not strings.
+    txt = lambda v: v.strip() if isinstance(v, str) else ""  # noqa: E731
     since, until = date_window(days, date_from, date_to, tz_offset_min)
     return await pvs.list_phones(db, source=source, q=q, page=page, page_size=page_size,
-                                 since=since, until=until)
+                                 since=since, until=until, owner_id=txt(assignee) or None,
+                                 job_source=txt(job_source), status=txt(status_filter),
+                                 reminder=txt(reminder))
 
 
 @router.get("/phone-verifications/logs/assigned-jobs",

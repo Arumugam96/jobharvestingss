@@ -451,7 +451,7 @@ export function getPhoneLogContacts(params = {}) {
 
 /** GET /phone-verifications/logs — logged calls (admins and business leads). Admins see
  * every call in the tenant; a business lead only their own (the backend forces it).
- * params: { status, assignment, reminder, date_from, date_to, tz_offset_min, q, page,
+ * params: { status, source (job source, e.g. "LinkedIn Feed"), assignment, reminder, date_from, date_to, tz_offset_min, q, page,
  * page_size, assignee } (date_from/date_to: LOCAL "YYYY-MM-DD" days, both inclusive, with
  * tz_offset_min = new Date().getTimezoneOffset(); every summary tile follows the range;
  * the older `days` still works when no range is sent).
