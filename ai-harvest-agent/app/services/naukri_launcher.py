@@ -276,7 +276,12 @@ async def launcher_login(timeout_s: int = 600) -> dict[str, Any]:
 
     if result and result.get("logged_in"):
         return _write_status({**result, "method": "launcher", "state": "done"})
+    if result:
+        # A hand-off arrived but didn't log in — keep where it landed for diagnosis.
+        error = "Launcher hand-off opened but the recruiter session was not logged in"
     logger.info("naukri_launcher_login_finished", logged_in=False, reason=error)
+    last = {k: result[k] for k in ("landed_url", "title", "naukri_cookie_count",
+                                   "naukri_cookie_names") if result and k in result}
     return _write_status({"checked_at": _now(), "method": "launcher", "logged_in": False,
                           "state": "timed_out" if error == NO_HANDOFF_MSG else "error",
-                          "error": error})
+                          "error": error, **last})

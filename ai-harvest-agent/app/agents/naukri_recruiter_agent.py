@@ -377,7 +377,11 @@ class NaukriRecruiterAgent:
             "checked_at": _now(), "method": "autologin", "logged_in": logged_in,
             "landed_url": landed.split("?")[0], "title": title, **cookies,
         }
-        logger.info("naukri_recruiter_autologin_finished", logged_in=logged_in)
+        # landed/title say WHY a hand-off didn't count as logged in (bounced to a
+        # login page vs. a logged-in page on a host is_recruiter_url doesn't know).
+        logger.info("naukri_recruiter_autologin_finished", logged_in=logged_in,
+                    landed=result["landed_url"], title=title,
+                    cookies=cookies["naukri_cookie_count"])
         return _write_status(result)
 
 
