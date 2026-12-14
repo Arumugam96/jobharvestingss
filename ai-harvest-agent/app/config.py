@@ -198,7 +198,7 @@ class Settings(BaseSettings):
     # asks are still classified and recorded in feed_diag.json as "dropped_vendor_ask".
     # Staffing-firm posts are dropped either way and never stored.
     linkedin_feed_keep_vendor_asks:          bool = False
-    linkedin_feed_search_date_posted:        str = "past-week"   # past-24h | past-week | past-month | "" (any)
+    linkedin_feed_search_date_posted:        str = "past-24h"   # past-24h | past-week | past-month | "" (any)
     linkedin_feed_search_max_scrolls:        int = 10
     linkedin_feed_search_max_posts_per_query: int = 20
     # Company details (size / HQ country+state / industry) for accepted feed leads.
