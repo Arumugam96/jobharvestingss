@@ -5,20 +5,22 @@ two different client markets: US requirements (C2C / W2 / H1B, USD rates) go to
 ``client_us`` and Indian ones (LPA / INR, Indian cities) go to ``client_in``.
 :func:`classify_feed_lead_tenant` decides, in order:
 
-1. **Phone** (strongest signal) — ``+1`` / ``001`` / ``1`` + 10 digits → US
-   (NANP also covers Canada, which can't be told apart from the number);
-   ``+91`` / ``0091`` / ``91`` + 10-digit mobile / ``0`` + 10-digit mobile → IN.
-   Other country codes and bare 10-digit numbers are ambiguous → no signal.
-2. **Location** — app/core/location.py's parsed country (United States / India),
+0. **Indian phone** — a +91 contact number is always ``client_in``, whatever the
+   LLM said.
+1. **LLM** (primary otherwise) — the feed extraction's ``tenant_id`` field ("client_in" |
+   "client_us" | "unknown"; the legacy ``market`` "IN" / "US" is also accepted),
+   judged from the whole post: USD vs INR/LPA rates, W2/C2C/H1B/GC, EST/PST vs
+   IST, US vs Indian cities, phone country codes.
+2. **Phone** — any other phone, used only when the LLM said "unknown": ``+1`` / ``001`` / ``1`` +
+   10 digits → US (NANP also covers Canada); ``+91`` / ``0091`` / ``91`` + 10-digit
+   mobile / ``0`` + 10-digit mobile → IN. Other codes / bare 10 digits → no signal.
+3. **Location** — app/core/location.py's parsed country (United States / India),
    else a word scan for US states (names, and ``, TX``-style codes), major US
    cities, "USA"/"United States"/"US"; Indian states, major Indian cities,
    "India"/"Pan India". A location naming BOTH markets is no signal.
-   If phone and location disagree, the phone wins.
-3. **LLM** — the feed extraction's ``market`` field ("US" | "IN" | "unknown"),
-   judged from cues like USD vs INR/LPA rates, W2/C2C/H1B/GC, EST/PST vs IST.
-4. **Fallback** — the run's own tenant (pre-classification behaviour). For an
-   ``internal`` run that means unclassifiable leads stay ``internal`` (which sees
-   every tenant anyway); classified leads still go to the client tenant.
+4. **Fallback** — the run's own tenant (e.g. ``client_in`` when the run is started
+   from the India client UI). For an ``internal`` run unclassifiable leads stay
+   ``internal`` (which sees every tenant anyway).
 
 Pure — no I/O — so it is unit-tested directly (tests/test_services/
 test_feed_tenant_classifier.py).
@@ -159,11 +161,14 @@ def market_from_location(location: str | None) -> str:
 _LLM_ALIASES = {
     "us": US, "usa": US, "u.s.": US, "united states": US, "north america": US,
     "in": IN, "india": IN, "ind": IN,
+    # The extraction LLM answers with the tenant id itself.
+    "client_us": US, "client_in": IN,
 }
 
 
 def normalize_market(value: object) -> str:
-    """The LLM's ``market`` value as US / IN / UNKNOWN (anything unrecognised)."""
+    """The LLM's ``tenant_id`` (client_us / client_in) or legacy ``market`` (US / IN)
+    value as US / IN / UNKNOWN (anything unrecognised)."""
     return _LLM_ALIASES.get(str(value or "").strip().lower(), UNKNOWN)
 
 
@@ -175,14 +180,16 @@ def classify_feed_lead_market(
     """(market, signal) — market is US / IN / UNKNOWN; signal names what decided it
     ("phone", "location", "llm" or "none")."""
     by_phone = market_from_phone(phone)
+    if by_phone == IN:
+        return IN, "phone"  # an Indian (+91) contact is always client_in
+    by_llm = normalize_market(llm_market)
+    if by_llm != UNKNOWN:
+        return by_llm, "llm"  # the LLM's judgement of the whole post decides
     if by_phone != UNKNOWN:
         return by_phone, "phone"  # wins over a conflicting location
     by_location = market_from_location(location)
     if by_location != UNKNOWN:
         return by_location, "location"
-    by_llm = normalize_market(llm_market)
-    if by_llm != UNKNOWN:
-        return by_llm, "llm"
     return UNKNOWN, "none"
 
 

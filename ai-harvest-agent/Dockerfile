@@ -49,7 +49,12 @@ COPY . .
 COPY supervisord.conf /etc/supervisor/conf.d/harvest.conf
 # Records the Naukri Launcher's auto-login hand-off (see the script). sed strips
 # CRLF in case the checkout converted line endings on Windows.
-RUN sed -i 's/\r$//' docker/xdg-open && install -m 0755 docker/xdg-open /usr/local/bin/xdg-open
+# The Launcher opens the hand-off two ways: shell.openExternal -> xdg-open
+# ("Default Browser"), or its Chrome path, which execs `google-chrome "<url>"`
+# ("Launch again on browser"). No real Chrome is in the image, so google-chrome
+# is the same recording shim — otherwise that click fails silently.
+RUN sed -i 's/\r$//' docker/xdg-open && install -m 0755 docker/xdg-open /usr/local/bin/xdg-open \
+    && ln -sf /usr/local/bin/xdg-open /usr/local/bin/google-chrome
 
 ENV DISPLAY=:99
 

@@ -18,7 +18,8 @@ JobTracker for live status.
 
 Tenant routing: the run row (and its llm_calls) belongs to the tenant that started
 it, but each lead row is filed under its own market's client tenant — client_us /
-client_in by phone, then location, then the extraction LLM's `market` field — and
+client_in: a +91 contact → client_in, else the extraction LLM's `tenant_id`, then phone,
+then location — and
 falls back to the run's tenant when unclassifiable (app/services/feed_tenant_classifier.py).
 The lead writes bind the session all-access so RLS (when active) allows that.
 """
@@ -64,8 +65,8 @@ _SETUP_HINT = (
 
 def _lead_dicts(leads: list, fallback_tenant: str) -> list[dict[str, Any]]:
     """ScrapedJobORM dicts for ``leads``, each stamped with its own ``tenant_id``:
-    the lead's market tenant (client_us / client_in — phone, then location, then the
-    extraction LLM's ``market``; app/services/feed_tenant_classifier.py), else
+    the lead's market tenant (client_us / client_in — a +91 phone, then the extraction
+    LLM's ``tenant_id``, then phone, then location; app/services/feed_tenant_classifier.py), else
     ``fallback_tenant`` (the tenant that started the run)."""
     out: list[dict[str, Any]] = []
     for lead in leads:

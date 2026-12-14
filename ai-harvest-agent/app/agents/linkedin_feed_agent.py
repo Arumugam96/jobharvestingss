@@ -370,8 +370,9 @@ class FeedLead:
     found_via:       list[str] = field(default_factory=list)  # "feed" / "search: <query>"
     category:        str = ""
     lead_confidence: float = 0.0
-    # Client market judged by the extraction LLM ("US" | "IN" | "unknown"); used only
-    # as the LLM step of app/services/feed_tenant_classifier.py (phone/location win).
+    # Client market judged by the extraction LLM's "tenant_id" (client_us → "US",
+    # client_in → "IN", else "unknown"). It decides the row's tenant in
+    # app/services/feed_tenant_classifier.py; phone/location are only the fallback.
     market:          str = "unknown"
 
     def to_scraped_job_dict(self) -> dict[str, Any]:
@@ -1748,11 +1749,10 @@ class LinkedInFeedAgent:
         return not self._keep_vendor_asks and c.get("category") in _VENDOR_ASK_CATEGORIES
 
     def _is_keeper(self, c: dict) -> bool:
-        """Accept only a prospect company above the confidence gate: never a staffing
-        firm; urgent direct hiring must show a HIGH need and be for IT roles; a vendor
-        requirement must be for IT roles; a vendor registration only has to be for
-        staffing / recruitment vendors (the classifier checks that). Vendor asks are
-        kept only when LINKEDIN_FEED_KEEP_VENDOR_ASKS is on."""
+        """Accept only an IT prospect company above the confidence gate: never a
+        staffing firm; every kept post must be IT-related (it_relevance); urgent direct
+        hiring must also show a HIGH need. Vendor asks are kept only when
+        LINKEDIN_FEED_KEEP_VENDOR_ASKS is on."""
         try:
             conf = float(c.get("confidence", 0.0) or 0.0)
         except (TypeError, ValueError):
@@ -1765,7 +1765,7 @@ class LinkedInFeedAgent:
             c.get("is_prospect")
             and not c.get("is_staffing_firm")
             and cat in _KEEPER_CATEGORIES
-            and (c.get("it_relevance") or cat == "vendor_registration")
+            and c.get("it_relevance")
             and (cat in _VENDOR_ASK_CATEGORIES or urgency == "high")
             and conf >= self._min_confidence
         )
@@ -1939,12 +1939,14 @@ class LinkedInFeedAgent:
             "text — never guess or construct one; if masked/partial, null), "
             '"recruiter_phone": str or null (ONLY if a phone number appears verbatim — '
             "never guess; E.164 with country code when unambiguous; if masked/partial, null), "
-            '"market": "US" | "IN" | "unknown" (the ONE field you may judge rather than copy: '
-            "which client market this opportunity is for. US = United States/Canada market "
-            "(USD or $/hr rates, W2 / C2C / 1099 / H1B / GC / USC / EAD / OPT visa terms, "
-            "EST/CST/PST time zones, US cities/states, US-style phone numbers). IN = India "
-            "(INR / LPA / lakh / crore, Indian cities/states, IST, +91 numbers, notice period, "
-            "PF / third-party payroll in India). unknown when the cues are absent or mixed)}"
+            '"tenant_id": "client_in" | "client_us" | "unknown" (the ONE field you must '
+            "judge rather than copy: is this an Indian or a USA opportunity? Decide from the "
+            "WHOLE post — where the work is, the rate currency, phone codes, time zones, "
+            "visa terms. client_us = United States (USD or $/hr rates, W2 / C2C / 1099 / "
+            "H1B / GC / USC / EAD / OPT, EST/CST/PST, US cities/states, +1 numbers). "
+            "client_in = India (INR / LPA / lakh / crore, Indian cities/states, IST, +91 "
+            "numbers, notice period, immediate joiners, PF / third-party payroll). unknown "
+            "only when there are no cues or they are truly mixed)}"
         )
         system = (
             "You extract structured data from a single LinkedIn post in which a company "
@@ -1984,10 +1986,11 @@ class LinkedInFeedAgent:
         The LLM's email/phone/registration link are kept only when grounded in the
         content it was sent (extracted["_source_text"], else the post text + mailto)
         or the post's own links; a DOM mailto address is the email fallback."""
-        # "market" is always filled ("unknown" at worst) — it doesn't make an empty
-        # extraction non-empty.
+        # "tenant_id" / "market" are always filled ("unknown" at worst) — they don't
+        # make an empty extraction non-empty.
         if not any(
-            not str(k).startswith("_") and k != "market" and v for k, v in extracted.items()
+            not str(k).startswith("_") and k not in ("tenant_id", "market") and v
+            for k, v in extracted.items()
         ):
             logger.info("linkedin_feed_lead_dropped_empty_extraction", urn=str(raw.get("urn", ""))[:40])
             return None
@@ -2127,7 +2130,7 @@ class LinkedInFeedAgent:
             is_promoted=bool(raw.get("is_promoted")),
             found_via=list(raw.get("found_via") or []),
             category=opportunity,
-            market=normalize_market(extracted.get("market")),
+            market=normalize_market(extracted.get("tenant_id") or extracted.get("market")),
         )
         lead.lead_confidence = self._score(lead, classification, text, roles)
         logger.info(
