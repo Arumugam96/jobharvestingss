@@ -73,7 +73,10 @@ _LOGIN_MARKERS = (
     "/recruit/login", "/nlogin", "accounts.naukri.com", "securelogin",
     "/employer-login", "msg=to&",
 )
-_RECRUITER_HOSTS = ("recruit.naukri.com", "resdex.naukri.com", "rms.naukri.com")
+# A logged-in recruit.naukri.com visit now lands on enterprise.naukri.com
+# ("My Naukri For Recruiters", verified live on the server 2026-12-14).
+_RECRUITER_HOSTS = ("recruit.naukri.com", "resdex.naukri.com", "rms.naukri.com",
+                    "enterprise.naukri.com")
 
 # A login form RENDERED on the page (same selectors premium_naukri_agent's
 # _verify_naukri_session uses). Hidden matches (e.g. a closed change-password
