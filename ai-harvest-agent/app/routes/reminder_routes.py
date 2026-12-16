@@ -3,7 +3,7 @@ Reminder routes (Reminders calendar page) — see reminder_service.
 
 Endpoints
 ─────────
-GET   /reminders/items        — my reminders (admins: every reminder), by date then time
+GET   /reminders/items        — my reminders + my phone-log reminders (admins: everyone's)
 POST  /reminders/items        — create a reminder (owned by the caller)
 PATCH /reminders/items/{id}   — mark done / reopen {status} and/or move {date} (snooze)
 
@@ -50,8 +50,11 @@ async def list_reminders(
     current_user: AuthenticatedUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> dict:
-    """`{"items": [reminder, ...]}` — the caller's reminders; every one in the tenant for admins."""
-    return {"items": await rs.list_reminders(db, current_user)}
+    """`{"items": [reminder, ...], "calls": [call log, ...]}` — the caller's stand-alone
+    reminders and phone-log reminders (call views with `follow_up_due_at`); every
+    owner's for admins."""
+    return {"items": await rs.list_reminders(db, current_user),
+            "calls": await rs.list_call_reminders(db, current_user)}
 
 
 @router.post("/items", status_code=status.HTTP_201_CREATED, summary="Create a reminder")

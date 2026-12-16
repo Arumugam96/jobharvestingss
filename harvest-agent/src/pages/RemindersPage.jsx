@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import {
   AlertTriangle, Calendar, CalendarClock, CalendarRange, Check, CheckCircle2, ChevronLeft, ChevronRight,
-  Clock, FileText, Handshake, Mail, Phone, Plus, RefreshCw, Search, Undo2, Users, Video, X,
+  Clock, ExternalLink, FileText, Handshake, Mail, Phone, PhoneCall, Plus, RefreshCw, Search, Undo2, Users,
+  Video, X,
 } from "lucide-react";
-import { createReminder, getReminders, updateReminder } from "../api";
+import { createReminder, getReminders, markFollowUpDone, updateReminder } from "../api";
+import { callLabel } from "../components/ContactHistory";
 import { C, GLASS_PANEL } from "../theme";
 import { LinkedInIcon, WhatsAppIcon } from "../components/ui";
 import { todayIso } from "../components/ConvertLeadModal";
@@ -14,9 +17,17 @@ import { useTenant } from "../TenantContext";
  * created; admins see every reminder in the tenant ("Team"), can narrow to their own
  * ("Mine") or one owner, and get the owner's initials on each chip. Clicking
  * a day/reminder opens the day drawer (Mark done / Reopen / Snooze 1 day →
- * PATCH /reminders/items/{id}); "New reminder" opens the form (POST). */
+ * PATCH /reminders/items/{id}); "New reminder" opens the form (POST).
+ *
+ * Two sources share the calendar: stand-alone reminders (the form, `reminders`
+ * table) and phone-log reminders (the reminder time set when logging a call, read
+ * from the call log — `calls` in the same response). A phone-log reminder is a
+ * "Call back" item: Mark done dismisses it through the existing follow-up endpoint
+ * (only the caller may), "Open call log" goes to the call; it can't be reopened or
+ * snoozed here — editing the call log changes its time. */
 
 // Reminder kinds (backend: reminder_service.ReminderKind) → icon + "what is scheduled".
+const CALL_TYPE = "Call back";
 const TYPES = {
   "Follow-up": { icon: Mail, phrase: "Follow-up due" },
   Call: { icon: Phone, phrase: "Call scheduled" },
@@ -25,6 +36,8 @@ const TYPES = {
   Submission: { icon: FileText, phrase: "Submission due" },
   Interview: { icon: Video, phrase: "Interview scheduled" },
   "Rate confirmation": { icon: Handshake, phrase: "Rate confirmation due" },
+  // Phone-log reminders only — not offered in the New reminder form.
+  [CALL_TYPE]: { icon: PhoneCall, phrase: "Call back due", fromCall: true },
 };
 const STATUS_LABEL = { overdue: "Overdue", today: "Due today", upcoming: "Upcoming", done: "Completed" };
 const DOW = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -70,12 +83,28 @@ function inStat(key, r, s, weekEnd) {
   return key === "week" ? s === "upcoming" && r.date <= weekEnd : s === key;
 }
 
+/** A phone-log reminder (a call view from GET /reminders/items `calls`) as a calendar item,
+ * dated in the viewer's local time. */
+function fromCall(c) {
+  const due = new Date(c.follow_up_due_at);
+  return {
+    id: `call-${c.id}`, source: "call", logId: c.id, jobId: c.job_id,
+    type: CALL_TYPE, company: c.company || c.contact_name || c.phone,
+    title: join([callLabel(c.status, c.outcome), c.phone]),
+    date: iso(due), time: `${pad(due.getHours())}:${pad(due.getMinutes())}`,
+    poc: c.contact_name, role: c.job_title, note: c.remarks,
+    status: c.follow_up_done_at ? "done" : "pending",
+    owner: c.called_by?.name || "", mine: !!c.mine,
+  };
+}
+
 const initials = (name) => (name || "?").split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
 
 const sortByWhen = (a, b) => (a.date === b.date ? a.time.localeCompare(b.time) : a.date.localeCompare(b.date));
 
 export default function RemindersPage() {
-  const { isAdmin } = useTenant();
+  const { isAdmin, canViewPhoneLogs } = useTenant();
+  const navigate = useNavigate();
   const today = todayIso();
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -95,7 +124,7 @@ export default function RemindersPage() {
     setError("");
     try {
       const res = await getReminders();
-      setItems(res?.items || []);
+      setItems([...(res?.items || []), ...(res?.calls || []).map(fromCall)]);
     } catch (err) {
       setError(err?.message || "Couldn't load reminders.");
     } finally {
@@ -169,6 +198,22 @@ export default function RemindersPage() {
       setBusyId(null);
     }
   };
+
+  // Phone-log reminder: dismiss via the existing follow-up endpoint (caller only).
+  const callDone = async (r) => {
+    setBusyId(r.id);
+    try {
+      await markFollowUpDone(r.logId);
+      setItems((list) => list.map((x) => (x.id === r.id ? { ...x, status: "done" } : x)));
+      setToast(`${r.company} — call back marked done`);
+    } catch (err) {
+      setToast(err?.message || "Couldn't update the reminder.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+  // The call in Phone logs (admins / business leads), else the job it was logged on.
+  const openCall = (r) => navigate(canViewPhoneLogs ? `/phone-logs/${r.logId}` : `/jobs/${encodeURIComponent(r.jobId)}`);
 
   const onCreated = (rec) => {
     setItems((list) => [...list, rec]);
@@ -294,7 +339,8 @@ export default function RemindersPage() {
       {drawer && !creating && (
         <DayDrawer date={drawer.date} focusId={drawer.focusId} items={byDate[drawer.date] || []} today={today}
           busyId={busyId} onClose={() => setDrawer(null)} onAdd={() => openForm(drawer.date)}
-          onDone={(r) => act(r, { status: "done" }, `${r.company} marked done`)}
+          onDone={(r) => (r.source === "call" ? callDone(r) : act(r, { status: "done" }, `${r.company} marked done`))}
+          onOpenCall={openCall} openCallLabel={canViewPhoneLogs ? "Open call log" : "Open job"}
           onReopen={(r) => act(r, { status: "pending" }, `${r.company} reopened`)}
           onSnooze={(r) => {
             const next = iso(addDays(fromIso(r.date), 1));
@@ -372,7 +418,7 @@ function MonthGrid({ cursor, today, byDate, selected, showOwner, onOpen, onAdd }
                   </span>
                   {list.slice(0, shown).map((r) => (
                     <span key={r.id} role="button" tabIndex={-1}
-                      className={`rc-chip rc-s-${statusOf(r, today)}`}
+                      className={`rc-chip rc-s-${statusOf(r, today)}${r.source === "call" ? " rc-src-call" : ""}`}
                       title={`${r.company} — ${phraseOf(r)} at ${r.time} · ${r.title}${showOwner ? ` · ${r.owner}` : ""}`}
                       onClick={(e) => { e.stopPropagation(); onOpen(dIso, r.id); }}>
                       <span className="rc-cico"><TypeIcon type={r.type} size={11} /></span>
@@ -391,6 +437,7 @@ function MonthGrid({ cursor, today, byDate, selected, showOwner, onOpen, onAdd }
         {["overdue", "today", "upcoming", "done"].map((s) => (
           <span key={s}><i className={`rc-dot rc-s-${s}`} />{STATUS_LABEL[s]}</span>
         ))}
+        <span><i className="rc-dot rc-src-call" />Phone-log reminder</span>
         <span className="rc-legend-tip">Hover a day and press + to add a reminder</span>
       </div>
     </div>
@@ -456,7 +503,8 @@ function Agenda({ items, today, page, setPage, showOwner, loading, onOpen }) {
   );
 }
 
-function DayDrawer({ date, focusId, items, today, busyId, onClose, onAdd, onDone, onReopen, onSnooze }) {
+function DayDrawer({ date, focusId, items, today, busyId, onClose, onAdd, onDone, onReopen, onSnooze,
+  onOpenCall, openCallLabel }) {
   const open = items.filter((r) => r.status !== "done").length;
   return (
     <>
@@ -486,6 +534,19 @@ function DayDrawer({ date, focusId, items, today, busyId, onClose, onAdd, onDone
                 <div className="rc-imeta">{join([r.title, r.role])}</div>
                 <div className="rc-ipoc"><Users size={14} />{join([r.poc, `owner ${r.owner}`])}</div>
                 {r.note && <p className="rc-inote">{r.note}</p>}
+                {r.source === "call" ? (
+                  <div className="rc-iacts">
+                    {!done && r.mine && (
+                      <button className="ha-btn ha-btn-secondary rc-sm" disabled={busy} onClick={() => onDone(r)}>
+                        <Check size={14} />Mark done
+                      </button>
+                    )}
+                    <button className="ha-btn ha-btn-secondary rc-sm" onClick={() => onOpenCall(r)}>
+                      <ExternalLink size={14} />{openCallLabel}
+                    </button>
+                    <span className="rc-isrc"><PhoneCall size={12} />From phone log</span>
+                  </div>
+                ) : (
                 <div className="rc-iacts">
                   <button className="ha-btn ha-btn-secondary rc-sm" disabled={busy}
                     onClick={() => (done ? onReopen(r) : onDone(r))}>
@@ -497,6 +558,7 @@ function DayDrawer({ date, focusId, items, today, busyId, onClose, onAdd, onDone
                     </button>
                   )}
                 </div>
+                )}
               </article>
             );
           })}
@@ -582,7 +644,7 @@ function ReminderForm({ initialDate, clients, onCancel, onCreated, onInvalid }) 
           {field("type", "What is scheduled", (
             <select id="rc-f-type" className="ha-input" value={form.type} onChange={set("type")}>
               <option value="">Select…</option>
-              {Object.entries(TYPES).map(([t, { phrase }]) => <option key={t} value={t}>{phrase}</option>)}
+              {Object.entries(TYPES).filter(([, k]) => !k.fromCall).map(([t, { phrase }]) => <option key={t} value={t}>{phrase}</option>)}
             </select>
           ))}
           {field("title", "Title", text("title", "e.g. Share revised profiles after feedback", { maxLength: 120 }), 6)}
@@ -698,6 +760,9 @@ const styles = `
   .rc-dot.rc-s-overdue{background:#DC2626;}
   .rc-dot.rc-s-today{background:${C.accent};}
   .rc-dot.rc-s-done{background:#CBD5E1;}
+  /* Phone-log reminders: dashed outline on the card, a matching legend swatch. */
+  .rc-chip.rc-src-call{border-style:dashed;}
+  .rc-dot.rc-src-call{background:transparent;border:1.5px dashed ${C.primary};width:9px;height:9px;}
 
   .rc-agroup{display:flex;align-items:baseline;gap:10px;padding:9px 18px;background:rgba(248,250,252,.7);border-bottom:1px solid #EFF2F7;}
   .rc-adate{font-size:12.5px;font-weight:600;color:${C.text};}
@@ -741,7 +806,8 @@ const styles = `
   .rc-imeta,.rc-ipoc{color:${C.textSoft};font-size:12.5px;}
   .rc-ipoc{margin-top:7px;}
   .rc-inote{margin:11px 0 0;font-size:12.5px;color:${C.textSoft};line-height:1.55;background:#F8FAFC;border:1px solid #EFF2F7;border-radius:8px;padding:9px 11px;white-space:pre-wrap;}
-  .rc-iacts{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;}
+  .rc-iacts{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:12px;}
+  .rc-isrc{margin-left:auto;display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:600;color:${C.textSoft};}
 
   .rc-form{max-width:940px;overflow:hidden;}
   .rc-preview{display:flex;align-items:center;gap:12px;padding:16px 24px;border-bottom:1px solid ${C.border};}
