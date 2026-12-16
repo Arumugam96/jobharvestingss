@@ -335,6 +335,25 @@ export function activateActiveLead(leadId) {
   return request(`/jobs/leads/${encodeURIComponent(leadId)}/activate`, { method: "POST" });
 }
 
+/** GET /reminders/items — my reminders (admins: every reminder), by date then time. Returns { items }. */
+export function getReminders() {
+  return request("/reminders/items");
+}
+
+/** POST /reminders/items — create a reminder { type, company, title, date, time, poc, role, note }.
+ * Returns the reminder. */
+export function createReminder(body) {
+  return request("/reminders/items", { method: "POST", body: JSON.stringify(body) });
+}
+
+/** PATCH /reminders/items/{id} — { status: "pending"|"done" } and/or { date } (snooze). Returns the reminder. */
+export function updateReminder(id, changes) {
+  return request(`/reminders/items/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(changes),
+  });
+}
+
 /** DELETE /jobs/{id}/assign — release a job you assigned to yourself (403 for anyone else). */
 export function unassignJob(jobId) {
   return request(`/jobs/${encodeURIComponent(jobId)}/assign`, { method: "DELETE" });

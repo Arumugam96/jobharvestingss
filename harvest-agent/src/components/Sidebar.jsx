@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import {
   SlidersHorizontal, LayoutList, History, Send, BarChart3, Radar, UserSearch, LogOut,
-  ChevronsLeft, ChevronsRight, Contact, FileSpreadsheet, Phone, ShieldCheck, Building2,
+  ChevronsLeft, ChevronsRight, Contact, FileSpreadsheet, Phone, ShieldCheck, Building2, CalendarClock,
 } from "lucide-react";
 import HealthBadge from "./HealthBadge";
 import { linkProps } from "../lib/openLink";
@@ -35,7 +35,7 @@ import { useTenant } from "../TenantContext";
  * is presentation only; the backend enforces access independently.
  *
  * Nav keys line up with HarvestAgent's `activePage` values
- * ("rules" | "jobs" | "demand" | "history" | "sources" | "leads" | "outreach"); pass the
+ * ("rules" | "jobs" | "demand" | "history" | "sources" | "leads" | "outreach" | "reminders"); pass the
  * current one as `activePage` to highlight it. "Analytics" has no target yet,
  * so it renders as an inert item (no onClick).
  */
@@ -202,6 +202,9 @@ export default function Sidebar({ activePage, onNavigate = () => {}, jobsCount, 
             )}
             {hasFeature("outreach") && (
               <NavItem glyph={Send} active={activePage === "outreach"} href="/outreach" onClick={() => go("outreach")}>Mail logs</NavItem>
+            )}
+            {hasFeature("jobs") && (
+              <NavItem glyph={CalendarClock} active={activePage === "reminders"} href="/reminders" onClick={() => go("reminders")}>Reminders</NavItem>
             )}
           </div>
           {canViewPhoneLogs && (

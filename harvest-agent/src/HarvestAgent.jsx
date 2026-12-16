@@ -30,6 +30,7 @@ import PhoneCallPage from "./pages/PhoneCallPage";
 import UserRolesPage from "./pages/UserRolesPage";
 import CompanyClassificationPage from "./pages/CompanyClassificationPage";
 import ActiveLeadsPage from "./pages/ActiveLeadsPage";
+import RemindersPage from "./pages/RemindersPage";
 
 /* Per-tenant route guard: a page whose feature flag is off for the current
  * tenant redirects to /jobs. Presentation-level only — the backend enforces
@@ -66,6 +67,7 @@ function activeKeyFromPath(pathname) {
   if (pathname.startsWith("/contacts")) return "contacts";
   if (pathname.startsWith("/outreach") || pathname.startsWith("/mail")) return "outreach";
   if (pathname.startsWith("/demand")) return "demand";
+  if (pathname.startsWith("/reminders")) return "reminders";
   if (pathname.startsWith("/phone-logs")) return "phone-logs";
   if (pathname.startsWith("/user-roles")) return "user-roles";
   if (pathname.startsWith("/company-classification")) return "company-classification";
@@ -343,6 +345,7 @@ export default function HarvestAgent({ onLogout }) {
           {/* Demand Search — landing, batch (?batch=) and job (?batch=&job=) views on
               one route: /demand/... itself is proxied to the API by nginx. */}
           <Route path="/demand" element={<FeatureGate feature="demand"><DemandSearchPage /></FeatureGate>} />
+          <Route path="/reminders" element={<FeatureGate feature="jobs"><RemindersPage /></FeatureGate>} />
           <Route path="/phone-logs" element={<PhoneLogsGate><PhoneLogsPage /></PhoneLogsGate>} />
           <Route path="/phone-logs/:logId" element={<PhoneLogsGate><PhoneCallPage /></PhoneLogsGate>} />
           <Route path="/user-roles" element={<AdminGate><UserRolesPage /></AdminGate>} />
