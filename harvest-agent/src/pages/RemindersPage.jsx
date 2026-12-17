@@ -15,9 +15,12 @@ import { useTenant } from "../TenantContext";
 /* Reminders (/reminders): scheduled follow-ups, calls and submissions as a month
  * calendar or a paged agenda (GET /reminders/items). Users see the reminders they
  * created; admins see every reminder in the tenant ("Team"), can narrow to their own
- * ("Mine") or one owner, and get the owner's initials on each chip. Clicking
- * a day/reminder opens the day drawer (Mark done / Reopen / Snooze 1 day →
- * PATCH /reminders/items/{id}); "New reminder" opens the form (POST).
+ * ("Mine") or one owner. Three views:
+ *  * Month — bordered reminder chips (type icon + company) and, beside the grid, the
+ *    selected day's full list (Mark done / Reopen / Snooze 1 day → PATCH /reminders/items/{id}).
+ *  * Week — one column per day listing every reminder; busy days scroll in their column.
+ *  * Agenda — a paged list.
+ * In Week and Agenda the same day list opens as a drawer. "New reminder" opens the form (POST).
  *
  * Two sources share the calendar: stand-alone reminders (the form, `reminders`
  * table) and phone-log reminders (the reminder time set when logging a call, read
@@ -50,6 +53,7 @@ const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate(
 const fromIso = (s) => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
 const addDays = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
 const monthStart = (d) => new Date(d.getFullYear(), d.getMonth(), 1);
+const mondayOf = (d) => addDays(d, -((d.getDay() + 6) % 7));
 const fmt = (d, opts) => d.toLocaleDateString("en-GB", opts);
 const longDate = (d) => fmt(d, { weekday: "long", day: "numeric", month: "short", year: "numeric" });
 const shortDate = (d) => fmt(d, { day: "numeric", month: "short" });
@@ -98,7 +102,13 @@ function fromCall(c) {
   };
 }
 
-const initials = (name) => (name || "?").split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
+/** "14 – 20 Dec 2026" (or "28 Dec – 3 Jan 2027" across a month). */
+function weekLabel(start) {
+  const end = addDays(start, 6);
+  const tail = fmt(end, { month: "short", year: "numeric" });
+  return start.getMonth() === end.getMonth() ? `${start.getDate()} – ${end.getDate()} ${tail}`
+    : `${shortDate(start)} – ${end.getDate()} ${tail}`;
+}
 
 const sortByWhen = (a, b) => (a.date === b.date ? a.time.localeCompare(b.time) : a.date.localeCompare(b.date));
 
@@ -115,7 +125,9 @@ export default function RemindersPage() {
   const [filters, setFilters] = useState(NO_FILTERS);
   const [scope, setScope] = useState("team"); // admins only: "team" (everyone) | "mine"
   const [page, setPage] = useState(1);
-  const [drawer, setDrawer] = useState(null); // { date, focusId }
+  const [weekStart, setWeekStart] = useState(() => mondayOf(new Date()));
+  const [sel, setSel] = useState(() => ({ date: todayIso(), focusId: null })); // day in the panel / drawer
+  const [drawer, setDrawer] = useState(false); // Week + Agenda show that day as a drawer
   const [busyId, setBusyId] = useState(null);
   const [toast, setToast] = useState("");
 
@@ -141,7 +153,7 @@ export default function RemindersPage() {
 
   useEffect(() => {
     if (!drawer) return undefined;
-    const onKey = (e) => { if (e.key === "Escape") setDrawer(null); };
+    const onKey = (e) => { if (e.key === "Escape") setDrawer(false); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [drawer]);
@@ -215,15 +227,55 @@ export default function RemindersPage() {
   // The call in Phone logs (admins / business leads), else the job it was logged on.
   const openCall = (r) => navigate(canViewPhoneLogs ? `/phone-logs/${r.logId}` : `/jobs/${encodeURIComponent(r.jobId)}`);
 
+  // Show a day's list: the panel beside the month grid, a drawer in Week / Agenda.
+  const openDay = (date, focusId = null) => {
+    setSel({ date, focusId });
+    if (view !== "month") setDrawer(true);
+  };
+
   const onCreated = (rec) => {
     setItems((list) => [...list, rec]);
     setCreating(null);
     setCursor(monthStart(fromIso(rec.date)));
-    setDrawer({ date: rec.date, focusId: rec.id });
+    setWeekStart(mondayOf(fromIso(rec.date)));
+    openDay(rec.date, rec.id);
     setToast(`${rec.company} — ${phraseOf(rec)} on ${shortDate(fromIso(rec.date))}`);
   };
 
-  const openForm = (date) => { setDrawer(null); setCreating(date || today); window.scrollTo({ top: 0 }); };
+  const openForm = (date) => { setDrawer(false); setCreating(date || today); window.scrollTo({ top: 0 }); };
+
+  // Prev / next steps a week in Week view, a month otherwise.
+  const step = (n) => {
+    if (view === "week") setWeekStart((w) => addDays(w, 7 * n));
+    else setCursor((c) => new Date(c.getFullYear(), c.getMonth() + n, 1));
+    setPage(1);
+  };
+  const goToday = () => {
+    setCursor(monthStart(new Date()));
+    setWeekStart(mondayOf(new Date()));
+    setSel({ date: today, focusId: null });
+    setPage(pageOfToday());
+  };
+  const switchView = (next) => {
+    if (next === "week") setWeekStart(mondayOf(fromIso(sel.date)));
+    if (next === "month" && view === "week") setCursor(monthStart(addDays(weekStart, 3)));
+    if (next === "agenda") setPage(pageOfToday());
+    setDrawer(false);
+    setView(next);
+  };
+
+  const dayProps = {
+    date: sel.date, focusId: sel.focusId, items: byDate[sel.date] || [], today, busyId,
+    onAdd: () => openForm(sel.date),
+    onDone: (r) => (r.source === "call" ? callDone(r) : act(r, { status: "done" }, `${r.company} marked done`)),
+    onOpenCall: openCall, openCallLabel: canViewPhoneLogs ? "Open call log" : "Open job",
+    onReopen: (r) => act(r, { status: "pending" }, `${r.company} reopened`),
+    onSnooze: (r) => {
+      const next = iso(addDays(fromIso(r.date), 1));
+      act(r, { date: next }, `Snoozed to ${shortDate(fromIso(next))}`);
+    },
+  };
+  const unit = view === "week" ? "week" : "month";
 
   return (
     <main className="ha-main rc-page">
@@ -278,21 +330,21 @@ export default function RemindersPage() {
 
             <div className="ha-card rc-toolbar">
               <div className="rc-nav">
-                <button className="ha-btn ha-btn-secondary rc-ibtn" aria-label="Previous month"
-                  onClick={() => { setCursor((c) => new Date(c.getFullYear(), c.getMonth() - 1, 1)); setPage(1); }}>
+                <button className="ha-btn ha-btn-secondary rc-ibtn" aria-label={`Previous ${unit}`} onClick={() => step(-1)}>
                   <ChevronLeft size={17} />
                 </button>
-                <span className="rc-period">{fmt(cursor, { month: "long", year: "numeric" })}</span>
-                <button className="ha-btn ha-btn-secondary rc-ibtn" aria-label="Next month"
-                  onClick={() => { setCursor((c) => new Date(c.getFullYear(), c.getMonth() + 1, 1)); setPage(1); }}>
+                <span className="rc-period">
+                  {view === "week" ? weekLabel(weekStart) : fmt(cursor, { month: "long", year: "numeric" })}
+                </span>
+                <button className="ha-btn ha-btn-secondary rc-ibtn" aria-label={`Next ${unit}`} onClick={() => step(1)}>
                   <ChevronRight size={17} />
                 </button>
-                <button className="ha-btn ha-btn-secondary rc-hbtn"
-                  onClick={() => { setCursor(monthStart(new Date())); setPage(pageOfToday()); }}>Today</button>
+                <button className="ha-btn ha-btn-secondary rc-hbtn" onClick={goToday}>Today</button>
               </div>
               <div className="rc-seg" role="group" aria-label="View">
-                <button aria-pressed={view === "month"} onClick={() => setView("month")}>Month</button>
-                <button aria-pressed={view === "agenda"} onClick={() => { setView("agenda"); setPage(pageOfToday()); }}>Agenda</button>
+                {[["month", "Month"], ["week", "Week"], ["agenda", "Agenda"]].map(([key, label]) => (
+                  <button key={key} aria-pressed={view === key} onClick={() => switchView(key)}>{label}</button>
+                ))}
               </div>
               <div style={{ flex: "1 1 auto" }} />
               <select className="ha-input rc-field" aria-label="Filter by type" value={filters.type}
@@ -325,28 +377,24 @@ export default function RemindersPage() {
               )}
             </div>
 
-            {view === "month" ? (
-              <MonthGrid cursor={cursor} today={today} byDate={byDate} selected={drawer?.date} showOwner={teamView}
-                onOpen={(date, focusId = null) => setDrawer({ date, focusId })} onAdd={openForm} />
-            ) : (
+            {view === "month" && (
+              <MonthGrid cursor={cursor} today={today} byDate={byDate} selected={sel.date} onOpen={openDay}
+                showOwner={teamView}>
+                <DayList {...dayProps} />
+              </MonthGrid>
+            )}
+            {view === "week" && (
+              <WeekBoard weekStart={weekStart} today={today} byDate={byDate} showOwner={teamView} onOpen={openDay} />
+            )}
+            {view === "agenda" && (
               <Agenda items={visible} today={today} page={page} setPage={setPage} showOwner={teamView}
-                loading={loading} onOpen={(r) => setDrawer({ date: r.date, focusId: r.id })} />
+                loading={loading} onOpen={(r) => openDay(r.date, r.id)} />
             )}
           </>
         )}
       </div>
 
-      {drawer && !creating && (
-        <DayDrawer date={drawer.date} focusId={drawer.focusId} items={byDate[drawer.date] || []} today={today}
-          busyId={busyId} onClose={() => setDrawer(null)} onAdd={() => openForm(drawer.date)}
-          onDone={(r) => (r.source === "call" ? callDone(r) : act(r, { status: "done" }, `${r.company} marked done`))}
-          onOpenCall={openCall} openCallLabel={canViewPhoneLogs ? "Open call log" : "Open job"}
-          onReopen={(r) => act(r, { status: "pending" }, `${r.company} reopened`)}
-          onSnooze={(r) => {
-            const next = iso(addDays(fromIso(r.date), 1));
-            act(r, { date: next }, `Snoozed to ${shortDate(fromIso(next))}`);
-          }} />
-      )}
+      {drawer && !creating && view !== "month" && <DayDrawer {...dayProps} onClose={() => setDrawer(false)} />}
       {toast && <div role="status" className="rc-toast">{toast}</div>}
     </main>
   );
@@ -354,9 +402,10 @@ export default function RemindersPage() {
 
 // Month grid sizing: the weeks share the viewport height left below the toolbar
 // (so the whole month shows without scrolling), never shorter than MIN_ROW_H.
-const MIN_ROW_H = 70; // one card per day on short laptop screens
-const DAY_HEAD_H = 40; // day number row + gap + cell padding
-const CHIP_H = 29;     // one reminder card incl. gap
+const MIN_ROW_H = 88; // one chip + "N more" on short laptop screens
+const DAY_HEAD_H = 42; // day number row + gap + cell padding
+const CHIP_H = 26;     // one reminder chip incl. gap
+const MORE_H = 18;     // the "N more" line
 const LEGEND_H = 52;   // legend strip + page bottom padding
 
 /** Row height that fits `weeks` rows between the grid's top and the viewport bottom. */
@@ -375,7 +424,8 @@ function useFitRowHeight(ref, weeks) {
   return rowH;
 }
 
-function MonthGrid({ cursor, today, byDate, selected, showOwner, onOpen, onAdd }) {
+/** Month grid with the selected day's list (`children`) in a panel beside it, as tall as the grid. */
+function MonthGrid({ cursor, today, byDate, selected, showOwner, onOpen, children }) {
   const lead = (cursor.getDay() + 6) % 7; // Monday-first
   const start = addDays(cursor, -lead);
   // Only the weeks this month spans (4–6), so short months get taller rows.
@@ -384,62 +434,95 @@ function MonthGrid({ cursor, today, byDate, selected, showOwner, onOpen, onAdd }
   const days = Array.from({ length: weeks * 7 }, (_, i) => addDays(start, i));
   const weeksRef = useRef(null);
   const rowH = useFitRowHeight(weeksRef, weeks);
-  const fits = Math.max(1, Math.floor((rowH - DAY_HEAD_H) / CHIP_H)); // cards that fit in a cell
+  const fits = Math.max(1, Math.floor((rowH - DAY_HEAD_H) / CHIP_H)); // chips that fit in a cell
+  const fitsWithMore = Math.max(1, Math.floor((rowH - DAY_HEAD_H - MORE_H) / CHIP_H));
+  const cardRef = useRef(null);
+  const [cardH, setCardH] = useState(null);
+  useLayoutEffect(() => { setCardH(cardRef.current?.offsetHeight || null); }, [rowH, weeks]);
   return (
-    <div className="ha-card" style={{ overflow: "hidden" }}>
-      <div className="rc-scroll">
-        <div className="rc-grid">
-          <div className="rc-dow">{DOW.map((d, i) => <div key={d} className={i > 4 ? "rc-wkend" : ""}>{d}</div>)}</div>
-          <div className="rc-weeks" ref={weeksRef} style={{ gridAutoRows: `${rowH}px` }}>
-            {days.map((d) => {
-              const dIso = iso(d);
-              const list = byDate[dIso] || [];
-              const overdue = list.filter((r) => statusOf(r, today) === "overdue").length;
-              const shown = Math.min(list.length, fits); // the rest show as "+N" in the day header
-              const cls = ["rc-day", d.getMonth() !== cursor.getMonth() && "rc-out",
-                (d.getDay() === 0 || d.getDay() === 6) && "rc-weekend", dIso < today && "rc-past",
-                dIso === today && "rc-today", dIso === selected && "rc-sel"].filter(Boolean).join(" ");
-              return (
-                <div key={dIso} role="button" tabIndex={0} className={cls} onClick={() => onOpen(dIso)}
-                  onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(dIso); } }}
-                  aria-label={`${longDate(d)}, ${list.length} reminders`}>
-                  <span className="rc-dhead">
-                    <span className="rc-dnum">{d.getDate()}</span>
-                    {dIso === today && <span className="rc-dtag">Today</span>}
-                    <span style={{ flex: 1 }} />
-                    {list.length > shown && (
-                      <span className="rc-more" title={`${list.length - shown} more — click the day to see all`}>+{list.length - shown}</span>
-                    )}
-                    {overdue > 0 && <span className="rc-dflag" title={`${overdue} overdue`}><AlertTriangle size={11} />{overdue}</span>}
-                    <button type="button" className="rc-dadd" aria-label={`Add reminder on ${longDate(d)}`}
-                      title="Add reminder" onClick={(e) => { e.stopPropagation(); onAdd(dIso); }}>
-                      <Plus size={13} />
-                    </button>
-                  </span>
-                  {list.slice(0, shown).map((r) => (
-                    <span key={r.id} role="button" tabIndex={-1}
-                      className={`rc-chip rc-s-${statusOf(r, today)}${r.source === "call" ? " rc-src-call" : ""}`}
-                      title={`${r.company} — ${phraseOf(r)} at ${r.time} · ${r.title}${showOwner ? ` · ${r.owner}` : ""}`}
-                      onClick={(e) => { e.stopPropagation(); onOpen(dIso, r.id); }}>
-                      <span className="rc-cico"><TypeIcon type={r.type} size={11} /></span>
-                      <span className="rc-ctime">{r.time}</span>
-                      <span className="rc-ctext">{r.company}</span>
-                      {showOwner && <span className="rc-cav">{initials(r.owner)}</span>}
+    <div className="rc-split">
+      <div className="ha-card rc-monthcard" ref={cardRef}>
+        <div className="rc-scroll">
+          <div className="rc-grid">
+            <div className="rc-dow">{DOW.map((d, i) => <div key={d} className={i > 4 ? "rc-wkend" : ""}>{d}</div>)}</div>
+            <div className="rc-weeks" ref={weeksRef} style={{ gridAutoRows: `${rowH}px` }}>
+              {days.map((d) => {
+                const dIso = iso(d);
+                const list = byDate[dIso] || [];
+                const shown = list.length > fits ? fitsWithMore : list.length;
+                const cls = ["rc-day", d.getMonth() !== cursor.getMonth() && "rc-out",
+                  (d.getDay() === 0 || d.getDay() === 6) && "rc-weekend", dIso < today && "rc-past",
+                  dIso === today && "rc-today", dIso === selected && "rc-sel"].filter(Boolean).join(" ");
+                return (
+                  <div key={dIso} role="button" tabIndex={0} className={cls} onClick={() => onOpen(dIso)}
+                    onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(dIso); } }}
+                    aria-label={`${longDate(d)}, ${list.length} reminders`} aria-pressed={dIso === selected}>
+                    <span className="rc-dhead">
+                      <span className="rc-dnum">{d.getDate()}</span>
+                      {dIso === today && <span className="rc-dtag">Today</span>}
                     </span>
-                  ))}
-                </div>
-              );
-            })}
+                    {list.slice(0, shown).map((r) => (
+                      <span key={r.id} role="button" tabIndex={-1} className={`rc-chip rc-s-${statusOf(r, today)}`}
+                        title={`${r.time} · ${r.company} — ${phraseOf(r)} · ${r.title}${showOwner ? ` · ${r.owner}` : ""}`}
+                        onClick={(e) => { e.stopPropagation(); onOpen(dIso, r.id); }}>
+                        <TypeIcon type={r.type} size={12} />
+                        <span className="rc-ctext">{r.company}</span>
+                      </span>
+                    ))}
+                    {list.length > shown && <span className="rc-more">{list.length - shown} more</span>}
+                  </div>
+                );
+              })}
+            </div>
           </div>
         </div>
+        <div className="rc-legend">
+          {["overdue", "today", "upcoming", "done"].map((s) => (
+            <span key={s}><i className={`rc-sw rc-s-${s}`} />{STATUS_LABEL[s]}</span>
+          ))}
+        </div>
       </div>
-      <div className="rc-legend">
-        {["overdue", "today", "upcoming", "done"].map((s) => (
-          <span key={s}><i className={`rc-dot rc-s-${s}`} />{STATUS_LABEL[s]}</span>
-        ))}
-        <span><i className="rc-dot rc-src-call" />Phone-log reminder</span>
-        <span className="rc-legend-tip">Hover a day and press + to add a reminder</span>
-      </div>
+      <aside className="ha-card rc-panel" style={cardH ? { height: cardH } : undefined} aria-label="Selected day">
+        {children}
+      </aside>
+    </div>
+  );
+}
+
+/** Week board: a column per day (Mon–Sun) listing every reminder; busy days scroll in their column. */
+function WeekBoard({ weekStart, today, byDate, showOwner, onOpen }) {
+  const ref = useRef(null);
+  const colH = useFitRowHeight(ref, 1);
+  const days = Array.from({ length: 7 }, (_, i) => addDays(weekStart, i));
+  return (
+    <div className="rc-week" ref={ref}>
+      {days.map((d, i) => {
+        const dIso = iso(d);
+        const list = byDate[dIso] || [];
+        return (
+          <section key={dIso} className={`ha-card rc-wcol${dIso === today ? " rc-today" : ""}`} style={{ height: colH }}
+            aria-label={`${longDate(d)}, ${list.length} reminders`}>
+            <div className="rc-whead">
+              <span className="rc-wdow">{DOW[i]}</span>
+              <span className="rc-wdate">{d.getDate()}</span>
+              {dIso === today && <span className="rc-dtag">Today</span>}
+              <span className="rc-wcount">{list.length || ""}</span>
+            </div>
+            <div className="rc-wbody">
+              {!list.length && <div className="rc-wempty">Nothing scheduled</div>}
+              {list.map((r) => (
+                <button key={r.id} type="button" className={`rc-wcard rc-s-${statusOf(r, today)}`}
+                  onClick={() => onOpen(dIso, r.id)}>
+                  <span className="rc-wtime"><TypeIcon type={r.type} size={12} />{r.time}</span>
+                  <span className="rc-wco">{r.company}</span>
+                  <span className="rc-wsub">{r.source === "call" ? r.title : phraseOf(r)}</span>
+                  {showOwner && <span className="rc-wsub">{r.owner}</span>}
+                </button>
+              ))}
+            </div>
+          </section>
+        );
+      })}
     </div>
   );
 }
@@ -503,19 +586,31 @@ function Agenda({ items, today, page, setPage, showOwner, loading, onOpen }) {
   );
 }
 
-function DayDrawer({ date, focusId, items, today, busyId, onClose, onAdd, onDone, onReopen, onSnooze,
+/** The drawer (Week / Agenda): the day list over a scrim. */
+function DayDrawer(props) {
+  return (
+    <>
+      <div className="rc-scrim" onClick={props.onClose} />
+      <aside className="rc-drawer" role="dialog" aria-modal="true" aria-labelledby="rc-dr-title">
+        <DayList {...props} />
+      </aside>
+    </>
+  );
+}
+
+/** One day's reminders with their actions — the month view's side panel, or the drawer's
+ * content (`onClose` adds its close button). */
+function DayList({ date, focusId, items, today, busyId, onClose, onAdd, onDone, onReopen, onSnooze,
   onOpenCall, openCallLabel }) {
   const open = items.filter((r) => r.status !== "done").length;
   return (
     <>
-      <div className="rc-scrim" onClick={onClose} />
-      <aside className="rc-drawer" role="dialog" aria-modal="true" aria-labelledby="rc-dr-title">
         <div className="rc-dr-head">
           <div>
             <h2 id="rc-dr-title">{longDate(fromIso(date))}</h2>
             <p>{items.length ? `${items.length} reminder${items.length === 1 ? "" : "s"} · ${open} open` : "No reminders scheduled"}</p>
           </div>
-          <button className="ha-btn ha-btn-secondary rc-ibtn" aria-label="Close" onClick={onClose}><X size={17} /></button>
+          {onClose && <button className="ha-btn ha-btn-secondary rc-ibtn" aria-label="Close" onClick={onClose}><X size={17} /></button>}
         </div>
         <div className="rc-dr-body">
           {!items.length && <div className="rc-empty"><strong>Nothing scheduled</strong>Add a reminder or adjust the filters.</div>}
@@ -568,7 +663,6 @@ function DayDrawer({ date, focusId, items, today, busyId, onClose, onAdd, onDone
             <Plus size={15} /> Add reminder for this day
           </button>
         </div>
-      </aside>
     </>
   );
 }
@@ -711,7 +805,7 @@ const styles = `
   .rc-link:hover{text-decoration:underline;}
 
   .rc-scroll{overflow-x:auto;}
-  .rc-grid{min-width:790px;}
+  .rc-grid{min-width:600px;}
   .rc-dow,.rc-weeks{display:grid;grid-template-columns:repeat(7,1fr);}
   .rc-dow{border-bottom:1px solid ${C.border};background:linear-gradient(180deg,rgba(239,246,255,.75),rgba(248,250,252,.4));}
   .rc-dow div{padding:9px 12px;font-size:12px;font-weight:700;color:${C.textSoft};letter-spacing:.1em;text-transform:uppercase;}
@@ -734,35 +828,60 @@ const styles = `
   .rc-dnum{font-size:14px;font-weight:700;color:${C.text};min-width:26px;height:26px;display:inline-flex;align-items:center;justify-content:center;border-radius:999px;font-variant-numeric:tabular-nums;}
   .rc-day.rc-today .rc-dnum{background:${C.primary};color:#fff;box-shadow:0 2px 6px rgba(37,99,235,.35);}
   .rc-dtag{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:${C.primary};}
-  .rc-dflag{display:inline-flex;align-items:center;gap:3px;font-size:10.5px;font-weight:700;color:#DC2626;background:#FEF2F2;border:1px solid #FBD5D5;border-radius:999px;padding:0 6px 0 4px;height:18px;}
-  .rc-dadd{width:22px;height:22px;border-radius:7px;border:1px solid #BFDBFE;background:#fff;color:${C.primary};display:inline-flex;align-items:center;justify-content:center;padding:0;cursor:pointer;opacity:0;transform:scale(.85);transition:opacity .15s, transform .15s, background .15s;}
-  .rc-day:hover .rc-dadd,.rc-day:focus-within .rc-dadd{opacity:1;transform:none;}
-  .rc-dadd:hover{background:${C.primary};color:#fff;border-color:${C.primary};}
-  .rc-chip{flex:none;display:flex;align-items:center;gap:6px;min-width:0;border-radius:7px;padding:2px 6px 2px 3px;font-size:12.5px;line-height:1.4;
-    background:#fff;border:1px solid #DBEAFE;color:${C.secondary};box-shadow:0 1px 2px rgba(15,23,42,.05);transition:transform .12s, box-shadow .12s;}
-  .rc-chip:hover{transform:translateY(-1px);box-shadow:0 4px 10px -4px rgba(15,23,42,.18);}
-  .rc-cico{width:19px;height:19px;flex:none;border-radius:5px;display:inline-flex;align-items:center;justify-content:center;background:${C.pale};color:${C.primary};}
-  .rc-ctime{font-weight:600;flex:none;font-variant-numeric:tabular-nums;opacity:.85;}
+  /* Reminder chip: bordered, tinted by status, type icon + company. */
+  .rc-chip{flex:none;display:flex;align-items:center;gap:6px;height:22px;min-width:0;box-sizing:border-box;padding:0 7px;
+    border:1px solid #DBEAFE;border-radius:6px;background:#F5F8FF;color:${C.primary};font-size:12px;cursor:pointer;
+    transition:box-shadow .12s, border-color .12s;}
+  .rc-chip:hover{box-shadow:0 3px 8px -4px rgba(15,23,42,.25);}
+  .rc-chip svg{flex:none;}
   .rc-ctext{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:${C.text};}
-  .rc-cav{flex:none;width:19px;height:19px;border-radius:999px;background:#E0E7FF;color:#3730A3;font-size:9px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;letter-spacing:.02em;}
-  .rc-chip.rc-s-overdue{border-color:#FBD5D5;color:#B91C1C;background:#FFF7F7;}
-  .rc-chip.rc-s-overdue .rc-cico{background:#FEE2E2;color:#DC2626;}
-  .rc-chip.rc-s-today{border-color:#FDE68A;color:#B45309;background:#FFFCF2;}
-  .rc-chip.rc-s-today .rc-cico{background:#FEF3C7;color:#B45309;}
-  .rc-chip.rc-s-done{border-color:${C.border};color:#94A3B8;background:#F8FAFC;box-shadow:none;}
-  .rc-chip.rc-s-done .rc-cico{background:#EEF2F6;color:#94A3B8;}
-  .rc-chip.rc-s-done .rc-ctext{text-decoration:line-through;color:#94A3B8;}
-  .rc-more{flex:none;display:inline-flex;align-items:center;height:18px;padding:0 7px;border-radius:999px;font-size:11px;font-weight:700;color:${C.primary};background:${C.pale};border:1px solid #BFDBFE;}
+  .rc-chip.rc-s-overdue{border-color:#FBD5D5;background:#FFF5F5;color:#DC2626;}
+  .rc-chip.rc-s-overdue .rc-ctext{color:#B91C1C;}
+  .rc-chip.rc-s-today{border-color:#FDE68A;background:#FFFBEB;color:#B45309;}
+  .rc-chip.rc-s-today .rc-ctext{color:#92400E;}
+  .rc-chip.rc-s-done{border-color:${C.border};background:#F8FAFC;color:#94A3B8;}
+  .rc-chip.rc-s-done .rc-ctext{color:#94A3B8;text-decoration:line-through;}
+  .rc-more{flex:none;font-size:12px;font-weight:600;color:${C.primary};padding-left:2px;}
   .rc-legend{display:flex;flex-wrap:wrap;align-items:center;gap:18px;padding:7px 16px;border-top:1px solid ${C.border};}
   .rc-legend span{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:${C.textSoft};}
-  .rc-legend .rc-legend-tip{margin-left:auto;color:#94A3B8;}
-  .rc-dot{display:inline-block;width:8px;height:8px;border-radius:999px;background:${C.primary};}
-  .rc-dot.rc-s-overdue{background:#DC2626;}
-  .rc-dot.rc-s-today{background:${C.accent};}
-  .rc-dot.rc-s-done{background:#CBD5E1;}
-  /* Phone-log reminders: dashed outline on the card, a matching legend swatch. */
-  .rc-chip.rc-src-call{border-style:dashed;}
-  .rc-dot.rc-src-call{background:transparent;border:1.5px dashed ${C.primary};width:9px;height:9px;}
+  .rc-sw{display:inline-block;width:12px;height:12px;box-sizing:border-box;border-radius:3px;border:1.5px solid #93C5FD;background:#F5F8FF;}
+  .rc-sw.rc-s-overdue{border-color:#FCA5A5;background:#FFF5F5;}
+  .rc-sw.rc-s-today{border-color:#FCD34D;background:#FFFBEB;}
+  .rc-sw.rc-s-done{border-color:#CBD5E1;background:#F8FAFC;}
+
+  /* Month grid + the selected day's panel. */
+  .rc-split{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:12px;align-items:start;}
+  .rc-monthcard{overflow:hidden;}
+  .rc-panel{display:flex;flex-direction:column;overflow:hidden;min-height:0;}
+  .rc-panel .rc-dr-head{padding:14px 16px;}
+  .rc-panel .rc-dr-body{padding:12px;gap:10px;}
+  .rc-panel .rc-dr-foot{padding:12px;}
+  .rc-panel .rc-item{padding:12px 13px;}
+
+  /* Week board. */
+  .rc-week{display:grid;grid-template-columns:repeat(7,minmax(150px,1fr));gap:10px;overflow-x:auto;}
+  .rc-wcol{display:flex;flex-direction:column;min-width:0;overflow:hidden;}
+  .rc-wcol.rc-today{box-shadow:0 0 0 2px rgba(37,99,235,.35);}
+  .rc-whead{display:flex;align-items:baseline;gap:7px;padding:10px 12px;border-bottom:1px solid ${C.border};flex:none;}
+  .rc-wcol.rc-today .rc-whead{background:rgba(239,246,255,.9);}
+  .rc-wdow{font-size:11.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:${C.textSoft};}
+  .rc-wdate{font-size:18px;font-weight:700;color:${C.text};}
+  .rc-wcount{margin-left:auto;font-size:12px;font-weight:600;color:${C.textSoft};}
+  .rc-wbody{flex:1;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:6px;}
+  .rc-wempty{padding:24px 4px;text-align:center;font-size:12.5px;color:#94A3B8;}
+  .rc-wcard{display:flex;flex-direction:column;gap:1px;width:100%;min-width:0;box-sizing:border-box;flex:none;text-align:left;font:inherit;cursor:pointer;
+    padding:7px 9px;border:1px solid #DBEAFE;border-radius:8px;background:#F5F8FF;color:${C.primary};}
+  .rc-wcard:hover{box-shadow:0 3px 8px -4px rgba(15,23,42,.25);}
+  .rc-wtime{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:700;font-variant-numeric:tabular-nums;}
+  .rc-wco,.rc-wsub{display:block;max-width:100%;}
+  .rc-wco{font-size:13px;font-weight:600;color:${C.text};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .rc-wsub{font-size:12px;color:${C.textSoft};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .rc-wcard.rc-s-overdue{border-color:#FBD5D5;background:#FFF5F5;color:#DC2626;}
+  .rc-wcard.rc-s-overdue .rc-wco{color:#B91C1C;}
+  .rc-wcard.rc-s-today{border-color:#FDE68A;background:#FFFBEB;color:#B45309;}
+  .rc-wcard.rc-s-done{border-color:${C.border};background:#F8FAFC;color:#94A3B8;}
+  .rc-wcard.rc-s-done .rc-wco,.rc-wcard.rc-s-done .rc-wsub{color:#94A3B8;}
+  .rc-wcard.rc-s-done .rc-wco{text-decoration:line-through;}
 
   .rc-agroup{display:flex;align-items:baseline;gap:10px;padding:9px 18px;background:rgba(248,250,252,.7);border-bottom:1px solid #EFF2F7;}
   .rc-adate{font-size:12.5px;font-weight:600;color:${C.text};}
@@ -836,6 +955,10 @@ const styles = `
 
   .rc-toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:1100;background:#0F2A4A;color:#fff;border-radius:10px;padding:12px 16px;font-size:13.5px;box-shadow:0 10px 30px rgba(15,23,42,.35);}
 
+  @media (max-width:1100px){
+    .rc-split{grid-template-columns:minmax(0,1fr);}
+    .rc-panel{height:auto !important;max-height:560px;}
+  }
   @media (max-width:760px){
     .rc-fgrid{grid-template-columns:repeat(2,1fr);}
     .rc-f{grid-column:span 2 !important;}
