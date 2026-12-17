@@ -30,6 +30,7 @@ import PhoneCallPage from "./pages/PhoneCallPage";
 import UserRolesPage from "./pages/UserRolesPage";
 import CompanyClassificationPage from "./pages/CompanyClassificationPage";
 import ActiveLeadsPage from "./pages/ActiveLeadsPage";
+import RFPDiscovery from "./pages/RFPDiscovery";
 import RemindersPage from "./pages/RemindersPage";
 
 /* Per-tenant route guard: a page whose feature flag is off for the current
@@ -71,6 +72,7 @@ function activeKeyFromPath(pathname) {
   if (pathname.startsWith("/phone-logs")) return "phone-logs";
   if (pathname.startsWith("/user-roles")) return "user-roles";
   if (pathname.startsWith("/company-classification")) return "company-classification";
+  if (pathname.startsWith("/dynamic-360")) return "dynamic-360";
   return "jobs"; // "/", "/jobs", "/jobs/:id"
 }
 
@@ -350,6 +352,9 @@ export default function HarvestAgent({ onLogout }) {
           <Route path="/phone-logs/:logId" element={<PhoneLogsGate><PhoneCallPage /></PhoneLogsGate>} />
           <Route path="/user-roles" element={<AdminGate><UserRolesPage /></AdminGate>} />
           <Route path="/company-classification" element={<AdminGate><CompanyClassificationPage /></AdminGate>} />
+          {/* Dynamic 360 section → RFP / tender discovery. UI only for now — the page
+              runs on its built-in mock data until the backend endpoints land. */}
+          <Route path="/dynamic-360" element={<main className="ha-main"><RFPDiscovery /></main>} />
           <Route path="*" element={<NotFound />} />
         </Route>
       </Routes>

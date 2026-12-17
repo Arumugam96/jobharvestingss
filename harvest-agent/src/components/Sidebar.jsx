@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import {
   SlidersHorizontal, LayoutList, History, Send, BarChart3, Radar, UserSearch, LogOut,
-  ChevronsLeft, ChevronsRight, Contact, FileSpreadsheet, Phone, ShieldCheck, Building2, CalendarClock,
+  ChevronsLeft, ChevronsRight, Contact, FileSpreadsheet, Phone, ShieldCheck, Building2, CalendarClock, Orbit,
 } from "lucide-react";
 import HealthBadge from "./HealthBadge";
 import { linkProps } from "../lib/openLink";
@@ -225,6 +225,10 @@ export default function Sidebar({ activePage, onNavigate = () => {}, jobsCount, 
               <NavItem glyph={BarChart3}>Analytics</NavItem>
             </div>
           )}
+          <div>
+            <div className="ha-navhead"><span>Dynamic 360</span></div>
+            <NavItem glyph={Orbit} active={activePage === "dynamic-360"} href="/dynamic-360" onClick={() => go("dynamic-360")}>RFP Discovery</NavItem>
+          </div>
         </nav>
         <div style={{ padding: 0, display: "flex", flexDirection: "column", gap: 8 }}>
           {onLogout && (
