@@ -708,6 +708,55 @@ def _close_open_followups_stmt(job_id: str, phone: str, now: datetime):
     )
 
 
+# Final outcomes close OTHER open call-backs (older calls' reminders), by reach:
+#   contact — every job of the contact (_contact_sibling_conds; this job only when the
+#             caller opted out with applyToContact: false), any number;
+#   job     — this job, any number;
+#   number  — this number (by phone key), any job.
+# The new call's own reminder, when the caller picked one, is left alone.
+CLOSING_OUTCOMES: dict[str, str] = {
+    "do_not_call": "contact", "not_interested": "contact",
+    "position_closed": "job",
+    "wrong_number": "number", "invalid_number": "number",
+}
+
+
+async def _close_followups_for_outcome(
+    db: AsyncSession, job: ScrapedJobORM, row: PhoneCallLogORM,
+    details: dict[str, Any] | None, now: datetime,
+) -> int:
+    """Mark the open call-backs a final outcome on `row` makes moot done at ``now``
+    (CLOSING_OUTCOMES); `row` itself is excluded. Returns rows closed. Does not commit."""
+    reach = CLOSING_OUTCOMES.get(row.call_outcome or "")
+    if reach is None:
+        return 0
+    L = PhoneCallLogORM
+    if reach == "number":
+        scope = _same_number_cond(row.phone)
+    elif reach == "job" or not applies_to_contact(row.call_outcome, details):
+        scope = L.job_id == job.id
+    else:
+        job_ids = [job.id]
+        conds = _contact_sibling_conds(job.id, await _job_identity(db, job, row.phone))
+        if conds:
+            job_ids += (await db.execute(
+                select(ScrapedJobORM.id)
+                .outerjoin(RecruiterORM, ScrapedJobORM.recruiter_id == RecruiterORM.id)
+                .where(*conds)
+            )).scalars().all()
+        scope = or_(*(L.job_id.in_(job_ids[i:i + _IN_CHUNK])
+                      for i in range(0, len(job_ids), _IN_CHUNK)))
+    result = await db.execute(apply_tenant(
+        update(L)
+        .where(scope, L.id != row.id, L.follow_up_due_at.is_not(None),
+               L.follow_up_done_at.is_(None), L.cleared_at.is_(None))
+        .values(follow_up_done_at=now, updated_at=now)
+        .execution_options(synchronize_session=False),
+        L.tenant_id,
+    ))
+    return result.rowcount or 0
+
+
 # How far ahead of the server clock a user-entered call time may be (device clock drift).
 CALLED_AT_MAX_SKEW = timedelta(minutes=5)
 
@@ -797,6 +846,7 @@ async def log_call(
     if outcome:
         await db.flush()  # row.id, for the flag's last_call_id
         await _apply_outcome_effects(db, job, user, row, details, now)
+        await _close_followups_for_outcome(db, job, row, details, now)
     claimed = 0
     if applies_to_contact(outcome, details) and not (
             outcome == "language_barrier" and details.get("reassign")):
@@ -2078,6 +2128,8 @@ async def update_call(
         if job is not None:  # a since-deleted job has nothing left to act on
             await db.flush()
             await _apply_outcome_effects(db, job, user, row, details, now)
+            if outcome != old_outcome:
+                await _close_followups_for_outcome(db, job, row, details, now)
     await db.commit()
     item = await get_log_item(db, log_id, user)
     if item is None:  # cannot happen: just updated, non-cleared, same tenant

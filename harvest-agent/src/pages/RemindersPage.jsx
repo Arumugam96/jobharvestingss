@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
-  AlertTriangle, Calendar, CalendarClock, CalendarRange, Check, CheckCircle2, ChevronLeft, ChevronRight,
+  AlertTriangle, Calendar, CalendarClock, CalendarRange, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight,
   Clock, ExternalLink, FileText, Handshake, Mail, Phone, PhoneCall, Plus, RefreshCw, Search, Undo2, Users,
   Video, X,
 } from "lucide-react";
@@ -599,10 +599,19 @@ function DayDrawer(props) {
 }
 
 /** One day's reminders with their actions — the month view's side panel, or the drawer's
- * content (`onClose` adds its close button). */
+ * content (`onClose` adds its close button). Each reminder is a one-line summary; its
+ * chevron expands the details and actions. The reminder clicked on the calendar
+ * (`focusId`) starts expanded. */
 function DayList({ date, focusId, items, today, busyId, onClose, onAdd, onDone, onReopen, onSnooze,
   onOpenCall, openCallLabel }) {
   const open = items.filter((r) => r.status !== "done").length;
+  const [expanded, setExpanded] = useState(() => new Set(focusId ? [focusId] : []));
+  useEffect(() => { setExpanded(new Set(focusId ? [focusId] : [])); }, [date, focusId]);
+  const toggle = (id) => setExpanded((prev) => {
+    const next = new Set(prev);
+    if (!next.delete(id)) next.add(id);
+    return next;
+  });
   return (
     <>
         <div className="rc-dr-head">
@@ -618,14 +627,23 @@ function DayList({ date, focusId, items, today, busyId, onClose, onAdd, onDone, 
             const s = statusOf(r, today);
             const done = s === "done";
             const busy = busyId === r.id;
+            const isOpen = expanded.has(r.id);
             return (
               <article key={r.id} className={`rc-item${done ? " rc-is-done" : ""}${r.id === focusId ? " rc-focus" : ""}`}>
-                <div className="rc-itop">
+                <button type="button" className="rc-isum" aria-expanded={isOpen} aria-controls={`rc-det-${r.id}`}
+                  onClick={() => toggle(r.id)}>
                   <span className="rc-itime"><Clock size={13} />{r.time}</span>
-                  <span className={`rc-pill rc-s-${s}`}>{STATUS_LABEL[s]}</span>
-                </div>
-                <h3>{r.company}</h3>
-                <div className="rc-isub"><TypeIcon type={r.type} size={14} />{phraseOf(r)}</div>
+                  <span className="rc-imain">
+                    <span className="rc-ico">{r.company}</span>
+                    <span className="rc-irow">
+                      <span className="rc-iphr"><TypeIcon type={r.type} size={12} /><span>{phraseOf(r)}</span></span>
+                      <span className={`rc-pill rc-s-${s}`}>{STATUS_LABEL[s]}</span>
+                    </span>
+                  </span>
+                  <ChevronDown size={16} className="rc-chev" aria-hidden="true" />
+                </button>
+                {isOpen && (
+                <div className="rc-idet" id={`rc-det-${r.id}`}>
                 <div className="rc-imeta">{join([r.title, r.role])}</div>
                 <div className="rc-ipoc"><Users size={14} />{join([r.poc, `owner ${r.owner}`])}</div>
                 {r.note && <p className="rc-inote">{r.note}</p>}
@@ -652,6 +670,8 @@ function DayList({ date, focusId, items, today, busyId, onClose, onAdd, onDone, 
                       <Clock size={14} />Snooze 1 day
                     </button>
                   )}
+                </div>
+                )}
                 </div>
                 )}
               </article>
@@ -856,7 +876,7 @@ const styles = `
   .rc-panel .rc-dr-head{padding:14px 16px;}
   .rc-panel .rc-dr-body{padding:12px;gap:10px;}
   .rc-panel .rc-dr-foot{padding:12px;}
-  .rc-panel .rc-item{padding:12px 13px;}
+  .rc-panel .rc-item{padding:10px 12px;}
 
   /* Week board. */
   .rc-week{display:grid;grid-template-columns:repeat(7,minmax(150px,1fr));gap:10px;overflow-x:auto;}
@@ -915,13 +935,23 @@ const styles = `
   .rc-item{border:1px solid ${C.border};border-radius:10px;padding:14px 15px;background:#fff;}
   .rc-item.rc-focus{border-color:${C.primary};box-shadow:0 0 0 3px rgba(37,99,235,.12);}
   .rc-item.rc-is-done{background:#F8FAFC;}
-  .rc-item h3{margin:0 0 4px;font-size:15px;font-weight:600;}
-  .rc-item.rc-is-done h3{color:${C.textSoft};}
-  .rc-itop{display:flex;align-items:center;justify-content:space-between;margin-bottom:9px;}
+  /* Collapsed summary row (time · company + what's due · status · chevron); the chevron
+     expands .rc-idet with the details and actions. */
+  .rc-isum{all:unset;box-sizing:border-box;display:flex;align-items:center;gap:10px;width:100%;cursor:pointer;border-radius:6px;}
+  .rc-isum:focus-visible{outline:2px solid ${C.primary};outline-offset:3px;}
+  .rc-imain{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px;}
+  .rc-irow{display:flex;align-items:center;gap:8px;min-width:0;}
+  .rc-irow .rc-pill{margin-left:auto;flex:none;padding:1px 8px;font-size:10.5px;}
+  .rc-iphr span{overflow:hidden;text-overflow:ellipsis;}
+  .rc-ico{font-size:14px;font-weight:600;color:${C.text};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .rc-iphr{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:500;color:${C.secondary};min-width:0;white-space:nowrap;overflow:hidden;}
+  .rc-iphr svg{flex:none;}
+  .rc-item.rc-is-done .rc-ico,.rc-item.rc-is-done .rc-iphr{color:${C.textSoft};text-decoration:line-through;}
+  .rc-chev{flex:none;color:${C.textSoft};transition:transform .15s;}
+  .rc-isum[aria-expanded="true"] .rc-chev{transform:rotate(180deg);color:${C.primary};}
+  .rc-idet{margin-top:10px;padding-top:10px;border-top:1px dashed ${C.border};}
   .rc-itime{display:inline-flex;align-items:center;gap:5px;font-size:12.5px;font-weight:600;color:${C.textSoft};}
-  .rc-isub,.rc-ipoc{display:flex;align-items:center;gap:7px;font-size:12.5px;}
-  .rc-isub{font-weight:600;color:${C.secondary};margin-bottom:6px;}
-  .rc-item.rc-is-done .rc-isub{color:${C.textSoft};text-decoration:line-through;}
+  .rc-ipoc{display:flex;align-items:center;gap:7px;font-size:12.5px;}
   .rc-imeta,.rc-ipoc{color:${C.textSoft};font-size:12.5px;}
   .rc-ipoc{margin-top:7px;}
   .rc-inote{margin:11px 0 0;font-size:12.5px;color:${C.textSoft};line-height:1.55;background:#F8FAFC;border:1px solid #EFF2F7;border-radius:8px;padding:9px 11px;white-space:pre-wrap;}
