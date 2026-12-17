@@ -28,7 +28,6 @@ import {
   RotateCcw,
   Loader2,
   AlertCircle,
-  ArrowLeft,
   Inbox,
   Mail,
   Phone,
@@ -812,17 +811,20 @@ const CSS = `
 .rfpd-card{background:${T.surface};border:1px solid ${T.border};border-radius:12px;
   padding:28px;box-shadow:0 1px 2px rgba(15,23,42,.04);}
 
-.rfpd-form{padding:22px 24px;}
-.rfpd-ph{display:flex;align-items:center;gap:12px;}
-.rfpd-phback{width:34px;height:34px;flex:none;display:inline-flex;align-items:center;justify-content:center;
-  border-radius:9px;border:1px solid ${T.border};background:#fff;color:${T.muted};cursor:pointer;
-  box-shadow:0 1px 2px rgba(15,23,42,.05);transition:.15s;}
-.rfpd-phback:hover{border-color:#BFDBFE;background:#EFF6FF;color:${T.primary};}
-.rfpd-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 32px;align-items:start;}
-.rfpd-grid > .rfpd-field + .rfpd-field{margin-top:0;padding-top:0;border-top:0;padding-left:32px;border-left:1px solid ${T.border};}
-@media (max-width:1000px){.rfpd-grid{grid-template-columns:minmax(0,1fr);}
-  .rfpd-grid > .rfpd-field + .rfpd-field{margin-top:24px;padding-top:24px;border-top:1px solid ${T.border};padding-left:0;border-left:0;}}
-.rfpd-form .rfpd-foot{margin-top:22px;}
+.rfpd-overlay{position:fixed;inset:0;z-index:1000;background:rgba(15,23,42,.45);
+  -webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px);display:flex;justify-content:center;
+  align-items:flex-start;padding:7vh 16px 24px;overflow-y:auto;}
+.rfpd-modal{width:100%;max-width:620px;background:#fff;border-radius:12px;color:${T.text};
+  box-shadow:0 20px 50px rgba(15,23,42,.3);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;}
+.rfpd-mhead{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px 22px;border-bottom:1px solid ${T.border};}
+.rfpd-mtitle{display:inline-flex;align-items:center;gap:8px;font-size:15px;font-weight:600;}
+.rfpd-msub{margin:3px 0 0;font-size:12.5px;color:${T.muted};}
+.rfpd-mclose{width:30px;height:30px;flex:none;border:0;background:transparent;border-radius:6px;color:${T.muted};
+  display:flex;align-items:center;justify-content:center;cursor:pointer;}
+.rfpd-mclose:hover{background:#F1F5F9;color:${T.text};}
+.rfpd-mbody{padding:20px 22px;}
+.rfpd-modal .rfpd-foot{margin-top:0;padding:13px 22px;border-top:1px solid ${T.border};background:#F8FAFC;border-radius:0 0 12px 12px;}
+.rfpd-modal .rfpd-field + .rfpd-field{margin-top:22px;padding-top:22px;}
 .rfpd-field + .rfpd-field{margin-top:28px;padding-top:28px;border-top:1px solid ${T.border};}
 .rfpd-label{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:600;margin-bottom:5px;}
 .rfpd-label svg{color:${T.muted};}
@@ -1280,9 +1282,13 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
 
   useEffect(() => () => clearInterval(tickRef.current), []);
 
+  /* Escape closes the New request popup (the sources dropdown takes Escape first) */
   useEffect(() => {
-    if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, [view]);
+    if (view !== 'search' || open) return undefined;
+    const onKey = (e) => { if (e.key === 'Escape') setView('results'); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [view, open]);
 
   /* facets are built from what actually came back, so the menus never offer a
      source or type that would return nothing */
@@ -1350,7 +1356,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   const scanned = running ? Math.min(runPlan.sources, scanIdx + 1) : runPlan.sources;
 
   /* ── requests list (landing page) ─────────────────────────────────────── */
-  if (view === 'results') {
+  const listPage = (() => {
     const allOpen = results.filter((r) => openRank(r) === 0).length;
     const closingSoon = results.filter((r) => { const d = daysUntil(r.due); return d !== null && d >= 0 && d <= 7; }).length;
     const withContact = results.filter((r) => r.email || r.phone).length;
@@ -1480,27 +1486,26 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
         </div>
       </>
     );
-  }
+  })();
 
   /* ── search page ──────────────────────────────────────────────────────── */
   let flatIdx = -1;
 
+  const closeForm = () => setView('results');
   return (
     <>
-      <style>{CSS}</style>
-      <div className="ha-pagehead">
-        <div className="rfpd-ph">
-          <button type="button" className="rfpd-phback" onClick={() => setView('results')}
-            aria-label="Back to RFP Discovery" title="Back to RFP Discovery">
-            <ArrowLeft size={16} strokeWidth={2.2} />
-          </button>
-          <h1 style={{ margin: 0 }}>New request</h1>
-        </div>
-      </div>
-
-      <div className="ha-pagebody">
-        <div className="ha-card rfpd-form">
-          <div className="rfpd-grid">
+      {listPage}
+      {view === 'search' && (
+        <div className="rfpd-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) closeForm(); }}>
+        <div className="rfpd-modal" role="dialog" aria-modal="true" aria-labelledby="rfpd-modal-title">
+          <div className="rfpd-mhead">
+            <div>
+              <div className="rfpd-mtitle" id="rfpd-modal-title"><Plus size={16} color={T.primary} /> New request</div>
+              <p className="rfpd-msub">Add keywords and pick the sources to search.</p>
+            </div>
+            <button type="button" className="rfpd-mclose" onClick={closeForm} aria-label="Close"><X size={18} /></button>
+          </div>
+          <div className="rfpd-mbody">
           {/* ── Field 1 · Keywords ───────────────────────────────────────── */}
           <section className="rfpd-field">
             <div className="rfpd-label">
@@ -1723,7 +1728,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
               </span>
             )}
             <span className="rfpd-spacer" />
-            <button type="button" className="ha-btn ha-btn-secondary" onClick={() => setView('results')}
+            <button type="button" className="ha-btn ha-btn-secondary" onClick={closeForm}
               style={{ height: 36, padding: '0 14px' }}>
               Cancel
             </button>
@@ -1758,7 +1763,8 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
             </button>
           </div>
         </div>
-      </div>
+        </div>
+      )}
     </>
   );
 }
