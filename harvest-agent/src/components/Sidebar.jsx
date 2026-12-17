@@ -226,7 +226,7 @@ export default function Sidebar({ activePage, onNavigate = () => {}, jobsCount, 
             </div>
           )}
           <div>
-            <div className="ha-navhead"><span>Dynamic 360</span></div>
+            <div className="ha-navhead"><span>Dynamics 365</span></div>
             <NavItem glyph={Orbit} active={activePage === "dynamic-360"} href="/dynamic-360" onClick={() => go("dynamic-360")}>RFP Discovery</NavItem>
           </div>
         </nav>

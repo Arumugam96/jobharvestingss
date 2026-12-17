@@ -352,7 +352,7 @@ export default function HarvestAgent({ onLogout }) {
           <Route path="/phone-logs/:logId" element={<PhoneLogsGate><PhoneCallPage /></PhoneLogsGate>} />
           <Route path="/user-roles" element={<AdminGate><UserRolesPage /></AdminGate>} />
           <Route path="/company-classification" element={<AdminGate><CompanyClassificationPage /></AdminGate>} />
-          {/* Dynamic 360 section → RFP / tender discovery. UI only for now — the page
+          {/* Dynamics 365 section → RFP / tender discovery. UI only for now — the page
               runs on its built-in mock data until the backend endpoints land. */}
           <Route path="/dynamic-360" element={<main className="ha-main"><RFPDiscovery /></main>} />
           <Route path="*" element={<NotFound />} />

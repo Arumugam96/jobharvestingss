@@ -29,9 +29,6 @@ import {
   Loader2,
   AlertCircle,
   ArrowLeft,
-  Building2,
-  CalendarClock,
-  ArrowUpRight,
   Inbox,
   Mail,
   Phone,
@@ -712,116 +709,100 @@ function Facet({ id, label, options, selected, openId, setOpenId, onPick, single
   );
 }
 
-/* ── result row ───────────────────────────────────────────────────────────── */
-function SkeletonRow() {
+/* ── requests table ───────────────────────────────────────────────────────── */
+/** The listings the page opens with, before any search has run. */
+function initialRequests() {
+  return SEED_RESULTS.map((row) => ({
+    ...row,
+    keyword: row.tags?.[0] ?? '',
+    match: 74 + (hash(row.id) % 26),
+    sample: false,
+  }));
+}
+
+const PILL = { display: 'inline-block', padding: '2px 9px', borderRadius: 6, fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap' };
+const DUE_TONE = {
+  ok: { color: '#047857', background: '#ECFDF3' },
+  soon: { color: '#B45309', background: '#FFFBEB' },
+  closed: { color: '#64748B', background: '#F1F5F9' },
+  tbc: { color: '#64748B', background: '#F8FAFC' },
+};
+
+function dueBadge(row) {
+  const left = daysUntil(row.due);
+  if (left === null) return { tone: 'tbc', text: 'TBC' };
+  if (left < 0) return { tone: 'closed', text: `Closed ${fmtDate(row.due)}` };
+  if (left <= 7) return { tone: 'soon', text: `${fmtDate(row.due)} · ${left}d left` };
+  return { tone: 'ok', text: fmtDate(row.due) };
+}
+
+function matchTone(m) {
+  if (m >= 90) return { color: '#047857', background: '#ECFDF3' };
+  if (m >= 80) return { color: '#1D4ED8', background: '#EFF6FF' };
+  return { color: '#64748B', background: '#F1F5F9' };
+}
+
+function SkeletonTr({ cols }) {
   return (
-    <div className="rfpd-row rfpd-skrow">
-      <div className="rfpd-rmain">
-        <div className="rfpd-sk" style={{ width: 54, height: 11, marginBottom: 10 }} />
-        <div className="rfpd-sk" style={{ width: '64%', height: 13, marginBottom: 10 }} />
-        <div className="rfpd-sk" style={{ width: '42%', height: 11 }} />
-      </div>
-      <div className="rfpd-rside">
-        <div className="rfpd-sk" style={{ width: 88, height: 12 }} />
-        <div className="rfpd-sk" style={{ width: 56, height: 10 }} />
-      </div>
-    </div>
+    <tr>
+      {Array.from({ length: cols }, (_, i) => (
+        <td key={i} className="ha-td">
+          <div className="rfpd-sk" style={{ width: i === 0 ? '80%' : '60%', height: 12 }} />
+        </td>
+      ))}
+    </tr>
   );
 }
 
-function ResultRow({ row, onOpen }) {
-  const left = daysUntil(row.due);
-  const closed = left !== null && left < 0;
-  const soon = left !== null && left >= 0 && left <= 7;
-  const matchCls = row.match >= 90 ? '' : row.match >= 80 ? ' is-mid' : ' is-low';
-
-  let due = 'Deadline TBC';
-  if (row.due) {
-    if (closed) due = `Closed ${fmtDate(row.due)}`;
-    else if (soon) due = `Closes in ${left}d`;
-    else due = fmtDate(row.due);
-  }
-
-  // a div, not a button: the contact details below are real mailto/tel links
-  // and anchors cannot be nested inside a button
+function RequestTr({ row, onOpen }) {
+  const due = dueBadge(row);
+  const closed = due.tone === 'closed';
+  const stop = (e) => e.stopPropagation();
   return (
-    <div
-      role="button"
-      tabIndex={0}
-      className={`rfpd-row${closed ? ' is-closed' : ''}`}
-      onClick={() => onOpen?.(row)}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          onOpen?.(row);
-        }
-      }}
-    >
-      <span className="rfpd-rmain">
-        <span className="rfpd-rtop">
+    <tr className="ha-row" onClick={onOpen ? () => onOpen(row) : undefined}
+      style={{ cursor: onOpen ? 'pointer' : 'default', opacity: closed ? 0.6 : 1 }}>
+      <td className="ha-td">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
           <span className="rfpd-tag">{row.type}</span>
-          <span className="rfpd-kwtag">{row.keyword}</span>
           {row.sample && <span className="rfpd-sample">sample</span>}
-        </span>
-        <span className="rfpd-rt">{row.title}</span>
-        <span className="rfpd-rsub">
-          <span>
-            <Building2 size={12} strokeWidth={2} />
-            {row.buyer}
-          </span>
-          <span>{row.location}</span>
-          <span>{row.sourceName}</span>
-          {row.ref && <span>{row.ref}</span>}
-        </span>
-
-        {(row.email || row.phone) && (
-          <span className="rfpd-contact">
-            {row.contactName && <span className="rfpd-cname">{row.contactName}</span>}
-            {row.email && (
-              <a
-                className="rfpd-clink"
-                href={`mailto:${row.email}`}
-                onClick={(e) => e.stopPropagation()}
-              >
-                <Mail size={12} strokeWidth={2} />
-                {row.email}
-              </a>
-            )}
-            {row.phone && (
-              <a
-                className="rfpd-clink"
-                href={`tel:${row.phone.replace(/[^+\d]/g, '')}`}
-                onClick={(e) => e.stopPropagation()}
-              >
-                <Phone size={12} strokeWidth={2} />
-                {row.phone}
-              </a>
-            )}
-          </span>
+        </div>
+        <div style={{ fontWeight: 600, color: T.text, lineHeight: 1.35 }}>{row.title}</div>
+        {row.ref && <div style={{ fontSize: 12, color: T.muted, marginTop: 3 }}>{row.ref}</div>}
+      </td>
+      <td className="ha-td">
+        <div style={{ color: T.text }}>{row.buyer}</div>
+        <div style={{ fontSize: 12, color: T.muted, marginTop: 3 }}>{row.location}</div>
+      </td>
+      <td className="ha-td" style={{ color: T.text, whiteSpace: 'nowrap' }}>{row.sourceName}</td>
+      <td className="ha-td">{row.keyword ? <span className="rfpd-kwtag">{row.keyword}</span> : '—'}</td>
+      <td className="ha-td" style={{ fontWeight: 600, color: T.text, whiteSpace: 'nowrap' }}>
+        {row.value ? fmtMoney(row.value, row.currency, row.locale) : '—'}
+      </td>
+      <td className="ha-td"><span style={{ ...PILL, ...DUE_TONE[due.tone] }}>{due.text}</span></td>
+      <td className="ha-td"><span style={{ ...PILL, ...matchTone(row.match) }}>{row.match}%</span></td>
+      <td className="ha-td" style={{ fontSize: 12.5 }}>
+        {row.contactName && <div style={{ color: T.text, marginBottom: 3 }}>{row.contactName}</div>}
+        {row.email && (
+          <a className="rfpd-clink" href={`mailto:${row.email}`} onClick={stop} style={{ display: 'flex', marginBottom: 2 }}>
+            <Mail size={12} strokeWidth={2} /> {row.email}
+          </a>
         )}
-      </span>
-
-      <span className="rfpd-rside">
-        {row.value ? (
-          <span className="rfpd-rval">{fmtMoney(row.value, row.currency, row.locale)}</span>
-        ) : null}
-        <span className={`rfpd-rdue${soon ? ' is-soon' : ''}`}>
-          <CalendarClock size={12} strokeWidth={2} />
-          {due}
-        </span>
-        <span className={`rfpd-match${matchCls}`}>{row.match}% match</span>
-      </span>
-
-      <ArrowUpRight className="rfpd-go" size={15} strokeWidth={2.2} />
-    </div>
+        {row.phone && (
+          <a className="rfpd-clink" href={`tel:${row.phone.replace(/[^+\d]/g, '')}`} onClick={stop} style={{ display: 'flex' }}>
+            <Phone size={12} strokeWidth={2} /> {row.phone}
+          </a>
+        )}
+        {!row.email && !row.phone && !row.contactName && <span style={{ color: '#94A3B8' }}>—</span>}
+      </td>
+    </tr>
   );
 }
 
 /* ── styles ───────────────────────────────────────────────────────────────── */
 const CSS = `
-.rfpd-root{min-height:100vh;background:${T.bg};color:${T.text};
+.rfpd-root{color:${T.text};
   font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;
-  -webkit-font-smoothing:antialiased;padding:40px 24px 64px;}
+  -webkit-font-smoothing:antialiased;padding:16px 24px 48px;}
 .rfpd-shell{max-width:720px;margin:0 auto;}
 
 .rfpd-head{margin-bottom:28px;}
@@ -831,6 +812,17 @@ const CSS = `
 .rfpd-card{background:${T.surface};border:1px solid ${T.border};border-radius:12px;
   padding:28px;box-shadow:0 1px 2px rgba(15,23,42,.04);}
 
+.rfpd-form{padding:22px 24px;}
+.rfpd-ph{display:flex;align-items:center;gap:12px;}
+.rfpd-phback{width:34px;height:34px;flex:none;display:inline-flex;align-items:center;justify-content:center;
+  border-radius:9px;border:1px solid ${T.border};background:#fff;color:${T.muted};cursor:pointer;
+  box-shadow:0 1px 2px rgba(15,23,42,.05);transition:.15s;}
+.rfpd-phback:hover{border-color:#BFDBFE;background:#EFF6FF;color:${T.primary};}
+.rfpd-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 32px;align-items:start;}
+.rfpd-grid > .rfpd-field + .rfpd-field{margin-top:0;padding-top:0;border-top:0;padding-left:32px;border-left:1px solid ${T.border};}
+@media (max-width:1000px){.rfpd-grid{grid-template-columns:minmax(0,1fr);}
+  .rfpd-grid > .rfpd-field + .rfpd-field{margin-top:24px;padding-top:24px;border-top:1px solid ${T.border};padding-left:0;border-left:0;}}
+.rfpd-form .rfpd-foot{margin-top:22px;}
 .rfpd-field + .rfpd-field{margin-top:28px;padding-top:28px;border-top:1px solid ${T.border};}
 .rfpd-label{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:600;margin-bottom:5px;}
 .rfpd-label svg{color:${T.muted};}
@@ -1088,9 +1080,9 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   const searchRef = useRef(null);
 
   /* results + run timer */
-  const [view, setView] = useState('search'); // search | results
-  const [phase, setPhase] = useState('idle'); // idle | loading | done
-  const [results, setResults] = useState([]);
+  const [view, setView] = useState('results'); // results (landing list) | search (new request)
+  const [phase, setPhase] = useState('done'); // idle | loading | done
+  const [results, setResults] = useState(initialRequests);
   const [sortBy, setSortBy] = useState('match'); // match | due
   const [fSources, setFSources] = useState([]);
   const [fKinds, setFKinds] = useState([]);
@@ -1229,8 +1221,6 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
     setDraft('');
     setSelected([]);
     setQuery('');
-    setResults([]);
-    setPhase('idle');
   };
 
   const runSearch = async () => {
@@ -1253,7 +1243,6 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
 
     setRunPlan({ sources: selected.length, duration });
     setElapsed(0);
-    setResults([]);
     clearFilters();
     setOpen(false);
     setPhase('loading');
@@ -1266,7 +1255,9 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
       // Drive the bar off real per-source progress once the endpoint streams it.
       await new Promise((r) => setTimeout(r, duration));
       if (runToken.current !== token) return; // backed out mid-run
-      setResults(buildResults(keywords, selected));
+      const found = buildResults(keywords, selected);
+      const ids = new Set(found.map((r) => r.id));
+      setResults((prev) => [...found, ...prev.filter((r) => !ids.has(r.id))]);
     } finally {
       if (runToken.current === token) {
         clearInterval(tickRef.current);
@@ -1276,12 +1267,15 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
     }
   };
 
-  /* leaving the results view cancels anything still running */
-  const backToSearch = () => {
+  /* "Add" opens the request form; cancelling a run keeps the list as it was */
+  const openNewRequest = () => {
+    if (running) cancelRun();
+    setView('search');
+  };
+  const cancelRun = () => {
     runToken.current += 1;
     clearInterval(tickRef.current);
-    if (phase === 'loading') setPhase('idle');
-    setView('search');
+    setPhase('done');
   };
 
   useEffect(() => () => clearInterval(tickRef.current), []);
@@ -1330,7 +1324,6 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
     });
   }, [filtered, sortBy]);
 
-  const openCount = useMemo(() => filtered.filter((r) => openRank(r) === 0).length, [filtered]);
   const filterCount =
     fSources.length +
     fKinds.length +
@@ -1356,169 +1349,136 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   // 1-based: the source being worked on right now
   const scanned = running ? Math.min(runPlan.sources, scanIdx + 1) : runPlan.sources;
 
-  /* ── results page ─────────────────────────────────────────────────────── */
+  /* ── requests list (landing page) ─────────────────────────────────────── */
   if (view === 'results') {
+    const allOpen = results.filter((r) => openRank(r) === 0).length;
+    const closingSoon = results.filter((r) => { const d = daysUntil(r.due); return d !== null && d >= 0 && d <= 7; }).length;
+    const withContact = results.filter((r) => r.email || r.phone).length;
+    const COLS = 8;
     return (
-      <div className="rfpd-root">
+      <>
         <style>{CSS}</style>
-
-        <div className="rfpd-shell">
-          <button type="button" className="rfpd-back" onClick={backToSearch}>
-            <ArrowLeft size={15} strokeWidth={2.2} />
-            {running ? 'Cancel run' : 'Edit search'}
-          </button>
-
-          <header className="rfpd-head">
-            <h1 className="rfpd-title">{running ? 'Running search' : 'Results'}</h1>
-            <div className="rfpd-query">
-              {keywords.map((kw) => (
-                <span className="rfpd-qchip" key={kw}>
-                  {kw}
-                </span>
-              ))}
-              <span className="rfpd-qmeta">
-                across {selected.length} source{selected.length === 1 ? '' : 's'}
-              </span>
-            </div>
-          </header>
-
-          <section className="rfpd-results">
+        <div className="ha-pagehead">
+          <div className="ha-pagehead-titles">
+            <h1>RFP Discovery</h1>
+            <p className="ha-sub">
+              {running
+                ? `Running search across ${runPlan.sources} source${runPlan.sources === 1 ? '' : 's'}…`
+                : `${results.length} business request${results.length === 1 ? '' : 's'} · ${allOpen} still open`}
+            </p>
+          </div>
+          <div className="ha-pagehead-actions">
             {running && (
-              <div className="rfpd-run">
-                <div className="rfpd-runtop">
-                  <Loader2 className="rfpd-spin" size={15} strokeWidth={2.4} />
-                  <span className="rfpd-runlabel">
-                    {scanningName ? `Scanning ${scanningName}…` : 'Starting run…'}
-                  </span>
-                  <span className="rfpd-clock">{fmtSecs(elapsed)}</span>
-                </div>
-                <div className="rfpd-bar">
-                  <div className="rfpd-barfill" style={{ width: `${pct}%` }} />
-                </div>
-                <div className="rfpd-runmeta">
-                  {scanned} of {runPlan.sources} sources · {keywords.length} keyword
-                  {keywords.length === 1 ? '' : 's'}
-                </div>
-              </div>
+              <button type="button" className="ha-btn ha-btn-secondary" onClick={cancelRun}
+                style={{ height: 34, padding: '0 14px' }}>
+                <X size={14} /> Cancel run
+              </button>
             )}
-
-            <div className="rfpd-rhead">
-              <span className="rfpd-rtitle">
-                {running
-                  ? 'Collecting results'
-                  : filterCount
-                  ? `${sorted.length} of ${results.length} requests`
-                  : `${sorted.length} business request${sorted.length === 1 ? '' : 's'}`}
-              </span>
-              {!running && results.length > 0 && (
-                <span className="rfpd-rmeta">
-                  found in {fmtSecs(runMs)}
-                  {sorted.length && openCount < sorted.length ? ` · ${openCount} still open` : ''}
-                </span>
-              )}
-              {!running && results.length > 1 && (
-                <div className="rfpd-sort">
-                  <button
-                    type="button"
-                    className={`rfpd-sortbtn${sortBy === 'match' ? ' is-on' : ''}`}
-                    onClick={() => setSortBy('match')}
-                  >
-                    Best match
-                  </button>
-                  <button
-                    type="button"
-                    className={`rfpd-sortbtn${sortBy === 'due' ? ' is-on' : ''}`}
-                    onClick={() => setSortBy('due')}
-                  >
-                    Closing soonest
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {!running && results.length > 0 && (
-              <div className="rfpd-filters">
-                <Facet
-                  id="src"
-                  label="Source"
-                  options={facets.sources}
-                  selected={fSources}
-                  openId={openFacet}
-                  setOpenId={setOpenFacet}
-                  onPick={flip(setFSources)}
-                />
-                <Facet
-                  id="due"
-                  label="Deadline"
-                  options={DEADLINE_OPTIONS}
-                  selected={fDue}
-                  openId={openFacet}
-                  setOpenId={setOpenFacet}
-                  onPick={setFDue}
-                  single
-                />
-                <Facet
-                  id="contact"
-                  label="Contact"
-                  options={CONTACT_OPTIONS}
-                  selected={fContact}
-                  openId={openFacet}
-                  setOpenId={setOpenFacet}
-                  onPick={setFContact}
-                  single
-                />
-                <Facet
-                  id="kind"
-                  label="Type"
-                  options={facets.kinds}
-                  selected={fKinds}
-                  openId={openFacet}
-                  setOpenId={setOpenFacet}
-                  onPick={flip(setFKinds)}
-                />
-                {facets.keywords.length > 1 && (
-                  <Facet
-                    id="kw"
-                    label="Keyword"
-                    options={facets.keywords}
-                    selected={fKeywords}
-                    openId={openFacet}
-                    setOpenId={setOpenFacet}
-                    onPick={flip(setFKeywords)}
-                  />
-                )}
-                {filterCount > 0 && (
-                  <button type="button" className="rfpd-fclear" onClick={clearFilters}>
-                    Clear filters
-                  </button>
-                )}
-              </div>
-            )}
-
-            {running && [0, 1, 2, 3].map((i) => <SkeletonRow key={i} />)}
-
-            {!running && sorted.length === 0 && (
-              <div className="rfpd-none">
-                <Inbox size={20} strokeWidth={1.8} />
-                {filterCount
-                  ? 'No requests match these filters.'
-                  : 'Nothing matched those keywords on the selected sources.'}
-                {filterCount > 0 && (
-                  <button type="button" className="rfpd-fclear" onClick={clearFilters}>
-                    Clear filters
-                  </button>
-                )}
-              </div>
-            )}
-
-            {!running &&
-              sorted.map((row) => (
-                // TODO: API — route to the request detail page
-                <ResultRow key={row.id} row={row} onOpen={onOpenRequest} />
-              ))}
-          </section>
+            <button type="button" className="ha-btn ha-btn-primary" onClick={openNewRequest}
+              style={{ height: 34, padding: '0 14px' }}>
+              <Plus size={15} /> Add
+            </button>
+          </div>
         </div>
-      </div>
+
+        <div className="ha-pagebody">
+          <div className="ha-runstats">
+            {[
+              { key: 'total', value: results.length, label: 'Business requests', color: T.primary },
+              { key: 'open', value: allOpen, label: 'Still open', color: '#047857' },
+              { key: 'soon', value: closingSoon, label: 'Closing in 7 days', color: '#B45309' },
+              { key: 'contact', value: withContact, label: 'With contact', color: T.text },
+            ].map((c) => (
+              <div key={c.key} className="ha-runstat">
+                <b style={{ color: c.color }}>{c.value}</b><span>{c.label}</span>
+              </div>
+            ))}
+          </div>
+
+          {running && (
+            <div className="rfpd-run" style={{ marginBottom: 0 }}>
+              <div className="rfpd-runtop">
+                <Loader2 className="rfpd-spin" size={15} strokeWidth={2.4} />
+                <span className="rfpd-runlabel">
+                  {scanningName ? `Scanning ${scanningName}…` : 'Starting run…'}
+                </span>
+                <span className="rfpd-clock">{fmtSecs(elapsed)}</span>
+              </div>
+              <div className="rfpd-bar"><div className="rfpd-barfill" style={{ width: `${pct}%` }} /></div>
+              <div className="rfpd-runmeta">
+                {scanned} of {runPlan.sources} sources · {keywords.join(', ')}
+              </div>
+            </div>
+          )}
+
+          <div className="ha-card" style={{ overflow: 'visible' }}>
+            {results.length > 0 && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '12px 16px', borderBottom: `1px solid ${T.border}` }}>
+                <div className="rfpd-filters" style={{ margin: 0, padding: 0 }}>
+                  <Facet id="src" label="Source" options={facets.sources} selected={fSources}
+                    openId={openFacet} setOpenId={setOpenFacet} onPick={flip(setFSources)} />
+                  <Facet id="due" label="Deadline" options={DEADLINE_OPTIONS} selected={fDue}
+                    openId={openFacet} setOpenId={setOpenFacet} onPick={setFDue} single />
+                  <Facet id="contact" label="Contact" options={CONTACT_OPTIONS} selected={fContact}
+                    openId={openFacet} setOpenId={setOpenFacet} onPick={setFContact} single />
+                  <Facet id="kind" label="Type" options={facets.kinds} selected={fKinds}
+                    openId={openFacet} setOpenId={setOpenFacet} onPick={flip(setFKinds)} />
+                  {facets.keywords.length > 1 && (
+                    <Facet id="kw" label="Keyword" options={facets.keywords} selected={fKeywords}
+                      openId={openFacet} setOpenId={setOpenFacet} onPick={flip(setFKeywords)} />
+                  )}
+                  {filterCount > 0 && (
+                    <button type="button" className="rfpd-fclear" onClick={clearFilters}>Clear filters</button>
+                  )}
+                </div>
+                <div className="rfpd-sort">
+                  <button type="button" className={`rfpd-sortbtn${sortBy === 'match' ? ' is-on' : ''}`}
+                    onClick={() => setSortBy('match')}>Best match</button>
+                  <button type="button" className={`rfpd-sortbtn${sortBy === 'due' ? ' is-on' : ''}`}
+                    onClick={() => setSortBy('due')}>Closing soonest</button>
+                </div>
+              </div>
+            )}
+            <div className="ha-table-scroll">
+              <table className="ha-table" style={{ minWidth: 1180 }}>
+                <thead className="ha-thead">
+                  <tr>
+                    <th className="ha-th" style={{ width: '27%' }}>Request</th>
+                    <th className="ha-th" style={{ width: '16%' }}>Buyer</th>
+                    <th className="ha-th" style={{ width: '9%' }}>Source</th>
+                    <th className="ha-th" style={{ width: '9%' }}>Keyword</th>
+                    <th className="ha-th" style={{ width: '7%' }}>Value</th>
+                    <th className="ha-th" style={{ width: '11%' }}>Deadline</th>
+                    <th className="ha-th" style={{ width: '6%' }}>Match</th>
+                    <th className="ha-th" style={{ width: '15%' }}>Contact</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {running && [0, 1, 2].map((i) => <SkeletonTr key={i} cols={COLS} />)}
+                  {!running && sorted.length === 0 && (
+                    <tr><td className="ha-td" colSpan={COLS} style={{ textAlign: 'center', padding: '56px 16px', color: T.muted }}>
+                      <Inbox size={30} color={T.primary} style={{ opacity: 0.5 }} />
+                      <div style={{ margin: '10px 0 4px', fontWeight: 600, color: T.text, fontSize: 15 }}>
+                        {filterCount ? 'No requests match these filters' : 'No business requests yet'}
+                      </div>
+                      {filterCount
+                        ? <button type="button" className="rfpd-fclear" onClick={clearFilters}>Clear filters</button>
+                        : <div style={{ fontSize: 13 }}>Click Add to search RFP sources by keyword.</div>}
+                    </td></tr>
+                  )}
+                  {sorted.map((row) => (
+                    // TODO: API — route to the request detail page
+                    <RequestTr key={row.id} row={row} onOpen={onOpenRequest} />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          {!running && runMs > 0 && (
+            <div style={{ fontSize: 12, color: T.muted }}>Last search found results in {fmtSecs(runMs)}.</div>
+          )}
+        </div>
+      </>
     );
   }
 
@@ -1526,19 +1486,21 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   let flatIdx = -1;
 
   return (
-    <div className="rfpd-root">
+    <>
       <style>{CSS}</style>
+      <div className="ha-pagehead">
+        <div className="rfpd-ph">
+          <button type="button" className="rfpd-phback" onClick={() => setView('results')}
+            aria-label="Back to RFP Discovery" title="Back to RFP Discovery">
+            <ArrowLeft size={16} strokeWidth={2.2} />
+          </button>
+          <h1 style={{ margin: 0 }}>New request</h1>
+        </div>
+      </div>
 
-      <div className="rfpd-shell">
-        <header className="rfpd-head">
-          <h1 className="rfpd-title">New request</h1>
-          <p className="rfpd-sub">
-            Add the keywords to track, pick the sources to harvest them from, and HarvestAgent
-            will pull matching RFPs on every run.
-          </p>
-        </header>
-
-        <div className="rfpd-card">
+      <div className="ha-pagebody">
+        <div className="ha-card rfpd-form">
+          <div className="rfpd-grid">
           {/* ── Field 1 · Keywords ───────────────────────────────────────── */}
           <section className="rfpd-field">
             <div className="rfpd-label">
@@ -1750,6 +1712,8 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
             )}
           </section>
 
+          </div>
+
           {/* ── actions ──────────────────────────────────────────────────── */}
           <div className="rfpd-foot">
             {needsSetup > 0 && (
@@ -1759,14 +1723,14 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
               </span>
             )}
             <span className="rfpd-spacer" />
-            {phase === 'done' && results.length > 0 && (
-              <button type="button" className="rfpd-viewlink" onClick={() => setView('results')}>
-                View {results.length} result{results.length === 1 ? '' : 's'}
-              </button>
-            )}
+            <button type="button" className="ha-btn ha-btn-secondary" onClick={() => setView('results')}
+              style={{ height: 36, padding: '0 14px' }}>
+              Cancel
+            </button>
             <button
               type="button"
-              className="rfpd-btn rfpd-ghost"
+              className="ha-btn ha-btn-secondary"
+              style={{ height: 36, padding: '0 14px' }}
               onClick={reset}
               disabled={!keywords.length && !selected.length}
             >
@@ -1775,7 +1739,8 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
             </button>
             <button
               type="button"
-              className="rfpd-btn rfpd-primary"
+              className="ha-btn ha-btn-primary"
+              style={{ height: 36, padding: '0 16px', opacity: !ready || running ? 0.55 : 1, cursor: !ready || running ? 'not-allowed' : 'pointer' }}
               onClick={runSearch}
               disabled={!ready || running}
             >
@@ -1793,8 +1758,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
             </button>
           </div>
         </div>
-
       </div>
-    </div>
+    </>
   );
 }
