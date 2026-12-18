@@ -1,0 +1,98 @@
+# Each source: url, type (see app/extractors/__init__.py), campaign, optional country/label/notes.
+# campaign: uk_renewal | uae_einvoicing | intent
+# `manual` holds hand-entered facts for sources that cannot be crawled automatically.
+
+sources:
+  # ---------------- UK public tenders ----------------
+  - url: https://www.contractsfinder.service.gov.uk/Notice/Attachment/c501fae9-e67c-41ce-a799-2c31f5d6e81d
+    type: uk_tender_attachment
+    campaign: uk_renewal
+    country: UK
+    label: DfE - IRIS365 D365 support contract (up for re-tender)
+
+  - url: https://www.find-tender.service.gov.uk/Notice/060119-2025
+    type: uk_tender_fts
+    campaign: uk_renewal
+    country: UK
+    label: Housing management transformation to D365 (runs to 2027)
+
+  - url: https://www.contractsfinder.service.gov.uk/Notice/b0897c63-82af-4e7e-a2ba-4768c1787ed9
+    type: uk_tender_cf
+    campaign: uk_renewal
+    country: UK
+    label: Vehicle Certification Agency - D365 upgrade & migration
+
+  - url: https://www.find-tender.service.gov.uk/procurement/ocds-h6vhtk-069d18
+    type: uk_tender_fts
+    campaign: uk_renewal
+    country: UK
+    label: Trent & Dove Housing - D365 partner services
+
+  - url: https://www.find-tender.service.gov.uk/Notice/018942-2026
+    type: uk_tender_fts
+    campaign: uk_renewal
+    country: UK
+    label: D365 CRM support (ref RSH0090) - renews Mar 2027
+
+  - url: https://www.find-tender.service.gov.uk/Notice/071662-2025
+    type: uk_tender_fts
+    campaign: uk_renewal
+    country: UK
+    label: Kent - D365 CRM annual support
+
+  - url: https://www.find-tender.service.gov.uk/procurement/ocds-h6vhtk-05debc
+    type: uk_tender_fts
+    campaign: uk_renewal
+    country: UK
+    label: Imperial War Museums - D365 consultants & developers lot
+
+  - url: https://www.find-tender.service.gov.uk/Notice/000448-2026
+    type: uk_tender_fts
+    campaign: uk_renewal
+    country: UK
+    label: Anchor - transformation consultant working with its D365 vendor
+
+  # ---------------- UAE ----------------
+  - url: https://www.tendersontime.com/uae-tenders/erp-tenders/
+    type: uae_tender_listing
+    campaign: uae_einvoicing
+    country: AE
+    label: UAE ERP tenders (includes a D365 implementation tender)
+    notes: Site is behind a Cloudflare bot challenge; it is not bypassed. Copy the tenders you can see in a browser into manual.tenders.
+    # manual:
+    #   tenders:
+    #     - title: "Supply and implementation of Microsoft Dynamics 365 ERP"
+    #       buyer_name: "..."
+    #       reference: "..."
+    #       deadline: "2027-01-31"
+    #       description: "..."
+    #       detail_url: "https://www.tendersontime.com/..."
+
+  - url: https://uaetechnewstracker.com/agp-article/945746961-dynamic-netsoft-targets-uae-dynamics-365-e-invoicing-readiness
+    type: news
+    campaign: uae_einvoicing
+    country: AE
+    label: UAE e-invoicing mandate - deadlines & readiness
+
+  - url: https://dynamicsstream.com/
+    type: competitor
+    campaign: uae_einvoicing
+    country: AE
+    label: Dynamics Stream - UAE e-invoicing for BC and F&O
+    notes: Crawls normally; the manual block below is only a fallback if the site becomes unreachable.
+    manual:
+      organisation: Dynamics Stream
+      summary: Already sells UAE e-invoicing solutions for Dynamics 365 Business Central and Finance & Operations.
+      d365_products: [Business Central, Finance & Operations]
+      intent: e_invoicing
+
+  # ---------------- Community forums ----------------
+  - url: https://community.dynamics.com/forums/thread/details/?threadid=6cfca1f3-967a-ef11-a671-7c1e52164557
+    type: forum_post
+    campaign: intent
+    label: Customer asking for a new Business Central partner (older post)
+
+  - url: https://community.dynamics.com/forums/thread/details/?threadid=3d40059b-dee3-f111-84ea-70a8a58b239f
+    type: forum_post
+    campaign: intent
+    label: GP to Business Central migration question

@@ -1,0 +1,42 @@
+"""Settings for the Dynamics 365 lead radar (RFP Discovery page).
+
+Part of the main API process. Every variable is prefixed `D365_` and read from the same
+ai-harvest-agent/.env. The database is the main app's (PostgreSQL); the optional LLM step
+uses the main app's configured provider (LLMService).
+"""
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+# ai-harvest-agent/ (repo) or /app (container)
+SERVICE_ROOT = PACKAGE_DIR.parent.parent
+# The one bind-mounted data directory (ai-harvest-agent/data -> /app/data), in its own sub-folder.
+DATA_DIR = SERVICE_ROOT / "data" / "dynamic365"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="D365_", env_file=SERVICE_ROOT / ".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+    # Off by default: rule-based extraction + template emails (what the demo was validated
+    # with). On: extraction is refined and emails are written by the app's configured LLM
+    # (EXTRACTION_LLM_MODEL — a small local model by default), so page input is capped.
+    llm_enabled: bool = False
+    llm_max_input_chars: int = 20_000
+    sources_file: Path = PACKAGE_DIR / "sources.yaml"
+    downloads_dir: Path = DATA_DIR / "downloads"
+    http_user_agent: str = "contact-sourcing-demo/0.1"
+    crawl_page_timeout_ms: int = 60_000
+    # Upper bound for extracting ONE source (follow-up fetches, PDF parsing, optional LLM).
+    # A source that exceeds it is logged as failed and the run moves on.
+    source_timeout_s: int = 300
+    # Days ahead of a contract end/renewal date that we treat as "in window"
+    renewal_window_days: int = 365
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
