@@ -1,13 +1,20 @@
 """Keyword search: turn a keyword into the pages a channel's extractor reads.
 
 RFP Discovery's "Run search" sends keywords + channels. For each (channel, keyword) the
-channel's searcher queries the site's own search and returns result URLs; those become
-SourceSpecs and go through the same extractors as the configured sources.yaml pages.
+channel's searcher queries the site's own search with the keyword as typed and returns the
+results as Candidates (URL + the title/snippet the site shows). The LLM then picks the ones
+that are actually about the keyword (pick_relevant -> llm.judge_relevance); the picked pages
+become SourceSpecs and go through the same extractors as the configured sources.yaml pages.
 
-  Contracts Finder    official search API (keyword as a phrase, recently published)
+  Contracts Finder    official search API (recently published notices)
   Find a Tender       the site's search form, in a real browser (the search needs JavaScript)
-  Economic Times      /topic/<keyword> (ET's search); articles are then checked for the keyword
+  Economic Times      /topic/<keyword> (ET's search)
   Dynamics Community  /search/?q=<keyword>, in a real browser (client-side results)
+
+Why the LLM step: the sites match loosely ('dynamic 365' also returns 'Dynamic Market'
+notices), and only something that understands the keyword can tell 'Microsoft Dynamics 365'
+from a notice that merely shares a word. When the LLM is disabled or fails, nothing is
+filtered: the site's own top results are read, in the site's order.
 
 Channels without an entry here (UAE listing behind Cloudflare, single news/competitor
 pages) have no keyword search; the UI shows them as unavailable for a search.
@@ -23,6 +30,7 @@ from urllib.parse import quote, urljoin
 
 from bs4 import BeautifulSoup
 
+from app.dynamic365 import llm
 from app.dynamic365.config import get_settings
 from app.dynamic365.extractors.base import ExtractContext
 
@@ -41,7 +49,14 @@ class SearchError(Exception):
     """A site's search could not be run (reported per channel+keyword, never fatal)."""
 
 
-Searcher = Callable[[str, ExtractContext, int], Awaitable[list[str]]]
+@dataclass(frozen=True)
+class Candidate:
+    url: str
+    text: str = ""  # what the site shows for the result (title, buyer, snippet) — what the LLM judges
+
+
+# searcher(keyword, ctx, max_candidates) -> candidates in the site's own order
+Searcher = Callable[[str, ExtractContext, int], Awaitable[list[Candidate]]]
 
 
 @dataclass(frozen=True)
@@ -50,12 +65,25 @@ class ChannelSearch:
     campaign: str
     country: str | None
     search: Searcher
+    # False: the search returns a listing page whose items the extractor judges itself
+    # (Economic Times topic page -> news_et asks the LLM per article).
+    llm_judged: bool = True
 
 
-def phrase(keyword: str) -> str:
-    """Multi-word keywords are searched as an exact phrase."""
-    k = keyword.strip()
-    return f'"{k}"' if " " in k and not k.startswith('"') else k
+def candidate_pool(limit: int) -> int:
+    """How many site results to show the LLM so that, after it drops the off-topic ones,
+    up to `limit` relevant pages are usually left."""
+    return min(50, limit * 3)
+
+
+async def pick_relevant(keyword: str, candidates: list[Candidate], limit: int) -> tuple[list[Candidate], bool]:
+    """The candidates the LLM judges to be about `keyword` (site order kept), capped at `limit`.
+    Returns (picked, judged); judged=False means the LLM was off or failed and the site's top
+    `limit` results were taken unfiltered."""
+    keep = await llm.judge_relevance(keyword, [c.text or c.url for c in candidates])
+    if keep is None:
+        return candidates[:limit], False
+    return [candidates[i] for i in keep][:limit], True
 
 
 def _since() -> date:
@@ -65,15 +93,26 @@ def _since() -> date:
 # --------------------------------------------------------------------------- Contracts Finder
 
 
-async def search_contracts_finder(keyword: str, ctx: ExtractContext, limit: int) -> list[str]:
-    body = {"searchCriteria": {"keyword": phrase(keyword), "publishedFrom": _since().isoformat()}, "size": limit}
+async def search_contracts_finder(keyword: str, ctx: ExtractContext, limit: int) -> list[Candidate]:
+    # The keyword as typed (an exact phrase '"dynamic 365"' finds nothing; plain 'dynamic 365'
+    # ranks the Dynamics 365 notices first).
+    body = {
+        "searchCriteria": {"keyword": keyword.strip(), "publishedFrom": _since().isoformat()},
+        "size": limit,
+    }
     try:
         resp = await ctx.http.post(CF_SEARCH_API, json=body)
         resp.raise_for_status()
         items = [n.get("item") or {} for n in resp.json().get("noticeList") or []]
     except Exception as e:
         raise SearchError(f"Contracts Finder search API failed: {type(e).__name__}: {e}") from e
-    return [CF_NOTICE.format(id=it["id"]) for it in items if it.get("id")][:limit]
+    return [
+        Candidate(
+            url=CF_NOTICE.format(id=it["id"]),
+            text=" — ".join(filter(None, [it.get("title"), it.get("organisationName"), it.get("description")])),
+        )
+        for it in items if it.get("id")
+    ][:limit]
 
 
 # --------------------------------------------------------------------------- browser searches
@@ -104,29 +143,34 @@ async def _browser_html(url: str, prepare: Callable | None = None, wait_selector
             await browser.close()
 
 
-def parse_fts_results(html: str, limit: int) -> list[str]:
-    """Notice links of a Find a Tender results page (only links tagged origin=SearchResults,
-    so navigation and 'recently viewed' notices are skipped)."""
-    out: list[str] = []
+def parse_fts_results(html: str, limit: int) -> list[Candidate]:
+    """Results of a Find a Tender results page, in page order: the notice link (only links
+    tagged origin=SearchResults, so navigation and 'recently viewed' notices are skipped) and
+    the result block's text (title, buyer, description snippet)."""
+    out: list[Candidate] = []
+    seen: set[str] = set()
     for a in BeautifulSoup(html, "lxml").find_all("a", href=True):
         m = re.search(r"/Notice/(\d{6}-\d{4})\b", a["href"])
         if not m or "origin=SearchResults" not in a["href"]:
             continue
         url = FTS_NOTICE.format(id=m.group(1))
-        if url not in out:
-            out.append(url)
+        if url in seen:
+            continue
+        seen.add(url)
+        block = a.find_parent("div", class_="search-result") or a
+        out.append(Candidate(url=url, text=block.get_text(" ", strip=True)))
         if len(out) >= limit:
             break
     return out
 
 
-async def search_find_a_tender(keyword: str, ctx: ExtractContext, limit: int) -> list[str]:
+async def search_find_a_tender(keyword: str, ctx: ExtractContext, limit: int) -> list[Candidate]:
     since = _since()
     timeout = get_settings().search_timeout_ms
 
     async def submit(page) -> None:
         box = page.locator("input[name=keywords]").first
-        await box.fill(phrase(keyword))
+        await box.fill(keyword.strip())
         for part, value in (("day", since.day), ("month", since.month), ("year", since.year)):
             field = page.locator(f"input[name='published_from[{part}]']")
             if await field.count():
@@ -141,21 +185,25 @@ async def search_find_a_tender(keyword: str, ctx: ExtractContext, limit: int) ->
     return parse_fts_results(html, limit)
 
 
-def parse_forum_results(html: str, limit: int) -> list[str]:
-    out: list[str] = []
+def parse_forum_results(html: str, limit: int) -> list[Candidate]:
+    """Thread links of a forum search page, in page order, with the link text (thread title)."""
+    out: list[Candidate] = []
+    seen: set[str] = set()
     for a in BeautifulSoup(html, "lxml").find_all("a", href=True):
         m = re.search(r"/forums/thread/details/\?threadid=([0-9a-f-]{36})", a["href"], re.I)
         if not m:
             continue
         url = urljoin(FORUM_BASE, f"forums/thread/details/?threadid={m.group(1).lower()}")
-        if url not in out:
-            out.append(url)
+        if url in seen:
+            continue
+        seen.add(url)
+        out.append(Candidate(url=url, text=a.get_text(" ", strip=True)))
         if len(out) >= limit:
             break
     return out
 
 
-async def search_dynamics_community(keyword: str, ctx: ExtractContext, limit: int) -> list[str]:
+async def search_dynamics_community(keyword: str, ctx: ExtractContext, limit: int) -> list[Candidate]:
     try:
         html = await _browser_html(FORUM_SEARCH.format(q=quote(keyword.strip())), None, "a[href*='threadid=']")
     except Exception as e:
@@ -170,12 +218,12 @@ def et_slug(keyword: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", keyword.lower()).strip("-")
 
 
-async def search_economic_times(keyword: str, ctx: ExtractContext, limit: int) -> list[str]:
+async def search_economic_times(keyword: str, ctx: ExtractContext, limit: int) -> list[Candidate]:
     slug = et_slug(keyword)
     if not slug:
         return []
-    # One listing page; news_et keeps only its articles that mention the keyword.
-    return [ET_TOPIC.format(slug=slug)]
+    # One listing page; news_et asks the LLM which of its articles are about the keyword.
+    return [Candidate(url=ET_TOPIC.format(slug=slug))]
 
 
 # --------------------------------------------------------------------------- registry
@@ -184,7 +232,7 @@ async def search_economic_times(keyword: str, ctx: ExtractContext, limit: int) -
 CHANNEL_SEARCH: dict[str, ChannelSearch] = {
     "contracts-finder": ChannelSearch("uk_tender_cf", "uk_renewal", "UK", search_contracts_finder),
     "find-a-tender": ChannelSearch("uk_tender_fts", "uk_renewal", "UK", search_find_a_tender),
-    "economic-times": ChannelSearch("et_news", "market_insights", "IN", search_economic_times),
+    "economic-times": ChannelSearch("et_news", "market_insights", "IN", search_economic_times, llm_judged=False),
     "dynamics-community": ChannelSearch("forum_post", "intent", None, search_dynamics_community),
 }
 

@@ -98,27 +98,24 @@ def parse_topic_page(html: str, base_url: str) -> list[dict[str, Any]]:
     return rows
 
 
-_STOPWORDS = {"and", "or", "the", "of", "for", "in", "on", "to", "a", "an", "with"}
-
-
-def keyword_terms(keyword: str) -> list[str]:
-    return [w for w in re.findall(r"[a-z0-9&+#.]+", keyword.lower()) if w not in _STOPWORDS and len(w) > 1]
-
-
-def relevant(row: dict[str, Any], today: date | None = None, keyword: str | None = None) -> bool:
-    """Recent enough, and about the keyword (every word of it in the title or summary) when
-    the page came from a keyword search — ET's topic search matches loosely, e.g. 'data
-    engineering' also returns data-centre and aircraft-engine stories. Without a keyword
-    (a configured topic page) the article must be about Dynamics / ERP / CRM."""
+def recent(row: dict[str, Any], today: date | None = None) -> bool:
     today = today or date.today()
-    if row["published"] and row["published"] < today - timedelta(days=MAX_AGE_DAYS):
-        return False
+    return not (row["published"] and row["published"] < today - timedelta(days=MAX_AGE_DAYS))
+
+
+def relevant(row: dict[str, Any], today: date | None = None) -> bool:
+    """For a configured topic page (no keyword): recent, and about Dynamics / ERP / CRM.
+    Keyword-search pages are judged by the LLM instead (see extract_et_topic)."""
     text = f"{row['title']} {row.get('summary') or ''}"
-    if keyword:
-        terms = keyword_terms(keyword)
-        low = text.lower()
-        return bool(terms) and all(re.search(rf"(?<![a-z0-9]){re.escape(t)}", low) for t in terms)
-    return mentions_d365(text) or bool(_RELEVANT.search(text))
+    return recent(row, today) and (mentions_d365(text) or bool(_RELEVANT.search(text)))
+
+
+async def _about_keyword(rows: list[dict[str, Any]], keyword: str) -> list[dict[str, Any]]:
+    """The articles the LLM judges to be about the keyword. ET's topic search matches loosely
+    ('data engineering' also returns data-centre and aircraft-engine stories). With the LLM
+    off or failing, every recent article on the page is kept (no filtering)."""
+    keep = await llm.judge_relevance(keyword, [f"{r['title']} — {r.get('summary') or ''}" for r in rows])
+    return rows if keep is None else [rows[i] for i in keep]
 
 
 class ArticleInsight(BaseModel):
@@ -164,7 +161,11 @@ async def extract_et_topic(spec: SourceSpec, page: Page | None, ctx: ExtractCont
     articles = parse_topic_page(html, spec.url)
     if not articles:
         raise ExtractionError("No articles found on the Economic Times page (the page layout may have changed)")
-    rows = [a for a in articles if relevant(a, keyword=spec.search_keyword)][:MAX_ROWS]
+    if spec.search_keyword:
+        rows = await _about_keyword([a for a in articles if recent(a)], spec.search_keyword)
+    else:
+        rows = [a for a in articles if relevant(a)]
+    rows = rows[:MAX_ROWS]
     topic = _topic(spec.url)
 
     insights: dict[int, ArticleInsight] = {}

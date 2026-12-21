@@ -23,7 +23,7 @@ from app.dynamic365.extractors import registry
 from app.dynamic365.extractors.base import ExtractContext, ExtractionError, SourceSpec
 from app.dynamic365.models import CrawlLog, Tender
 from app.dynamic365.scoring import apply_renewal_date
-from app.dynamic365.search import CHANNEL_SEARCH, SearchError
+from app.dynamic365.search import CHANNEL_SEARCH, SearchError, candidate_pool, pick_relevant
 
 log = logging.getLogger(__name__)
 
@@ -71,7 +71,14 @@ async def _search_specs(
         for kw in keywords:
             progress("searching", None, label=f"Searching {name} for “{kw}”")
             try:
-                urls = await cs.search(kw, ctx, limit)
+                candidates = await cs.search(kw, ctx, candidate_pool(limit) if cs.llm_judged else limit)
+                judged = False
+                if cs.llm_judged and candidates:
+                    progress("searching", None, label=f"Checking {len(candidates)} {name} results for “{kw}”")
+                    picked, judged = await pick_relevant(kw, candidates, limit)
+                else:
+                    picked = candidates[:limit]
+                urls = [c.url for c in picked]
             except SearchError as e:
                 report.searches.append({"channel": cid, "keyword": kw, "found": 0, "error": str(e)})
                 report.failures.append({"url": name, "type": cid, "error": f"search “{kw}”: {e}"})
@@ -82,7 +89,12 @@ async def _search_specs(
                 report.searches.append({"channel": cid, "keyword": kw, "found": 0, "error": msg})
                 report.failures.append({"url": name, "type": cid, "error": f"search “{kw}”: {msg}"})
                 continue
-            report.searches.append({"channel": cid, "keyword": kw, "found": len(urls)})
+            # found: pages read; candidates: what the site returned; checked_by: "llm" when the
+            # LLM picked the relevant ones, "site" when its results were taken unfiltered
+            report.searches.append({
+                "channel": cid, "keyword": kw, "found": len(urls), "candidates": len(candidates),
+                "checked_by": "llm" if judged else "site",
+            })
             for url in urls:
                 found_by[url] = merge_keywords(found_by.get(url), [kw])
                 if url not in specs:

@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import TypeVar
 
 from json_repair import repair_json
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from app.config import get_settings as get_app_settings
 from app.dynamic365.config import get_settings
@@ -51,6 +52,43 @@ async def extract(schema: type[T], instructions: str, content: str, source_url: 
     except Exception as e:  # provider down / timeout -> rules fallback
         log.error("LLM extraction failed for %s: %s", source_url, e)
     return None
+
+
+class _Relevant(BaseModel):
+    relevant: list[int] = Field(
+        default_factory=list, description="The [n] numbers of the results that are about the keyword"
+    )
+
+
+_RELEVANCE_INSTRUCTIONS = (
+    'A user searched public tender and news sites for: "{keyword}". Below are the numbered '
+    "search results (title and snippet). Return the numbers of the results that are genuinely "
+    "about what the user searched for. Treat spelling variants, singular/plural and "
+    "abbreviations as the same thing (e.g. 'dynamic 365' = 'Microsoft Dynamics 365' = 'D365'). "
+    "Leave out results that only share a word with the search (e.g. a 'Dynamic Market' notice "
+    "for 'dynamic 365'). If none are relevant, return an empty list."
+)
+# Small local models: keep each result short so a batch fits the context window.
+_RELEVANCE_SNIPPET_CHARS = 300
+_WS = re.compile(r"\s+")
+
+
+async def judge_relevance(keyword: str, texts: list[str]) -> list[int] | None:
+    """Which search results are about `keyword`, decided by the LLM from each result's text
+    (title + snippet as the site shows it). Returns the indexes to keep, in order; None when
+    the LLM is disabled or fails, so the caller keeps the site's results unfiltered."""
+    if not texts:
+        return []
+    snippets = [_WS.sub(" ", t or "").strip()[:_RELEVANCE_SNIPPET_CHARS] for t in texts]
+    listing = "\n".join(f"[{i}] {s}" for i, s in enumerate(snippets))
+    result = await extract(
+        _Relevant, _RELEVANCE_INSTRUCTIONS.format(keyword=keyword.strip()), listing, f"keyword search: {keyword}"
+    )
+    if result is None:
+        return None
+    keep = sorted({i for i in result.relevant if 0 <= i < len(texts)})
+    log.info("LLM kept %d of %d results for %r", len(keep), len(texts), keyword)
+    return keep
 
 
 async def complete(prompt: str, system: str, max_tokens: int = 4000) -> str | None:

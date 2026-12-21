@@ -3,8 +3,12 @@
  * -----------------------------------------------------------------------------
  * New search page for RFP / tender harvesting.
  *
- *   Field 1 · Keywords     manual multi-add (Enter, comma or Tab commits a chip;
- *                          paste splits on commas / newlines; Backspace pops)
+ *   Field 1 · Keywords     manual multi-add (Enter, comma or Tab commits a keyword;
+ *                          paste splits on commas / newlines). Keywords show as
+ *                          pills below the input: a blue star marks a keyword as
+ *                          required (data is fetched for it), an empty star is a
+ *                          suggestion that is not searched. "Dynamics 365" is
+ *                          always required. Pills animate with FLIP (useFlipList).
  *   Field 2 · Connections  grouped multi-select of the sites where governments
  *                          and companies publish RFPs
  *
@@ -16,7 +20,7 @@
  *   GET  /dynamic365/runs[/{id}]   -> poll progress { status, done, total, current }
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getD365Connections, getD365Requests, getD365Run, listD365Runs, startD365Run } from '../api';
 import { openInNewTab } from '../lib/openLink';
 import {
@@ -33,6 +37,7 @@ import {
   Inbox,
   Mail,
   Phone,
+  Star,
 } from 'lucide-react';
 
 /* ── design tokens ────────────────────────────────────────────────────────── */
@@ -47,7 +52,184 @@ const T = {
   surface: '#FFFFFF',
 };
 
-const MAX_KEYWORDS = 25;
+const MAX_KEYWORDS = 25; // required (starred) keywords per run; the API caps the list at 25
+
+/* ── keyword pills ───────────────────────────────────────────────────────────
+ * Each keyword is { id, text, starred, locked }. Starred = required, so it is
+ * sent to POST /dynamic365/runs; unstarred pills are suggestions only.
+ * ------------------------------------------------------------------------- */
+const LOCKED_KEYWORD = 'Dynamics 365';
+const SUGGESTED_KEYWORDS = [
+  'Business Central',
+  'Power Platform',
+  'Dynamics CRM',
+  'D365 Finance & Operations',
+  'ERP implementation',
+];
+let kwSeq = 0;
+const newKeyword = (text, starred, locked = false) => ({ id: `kw${++kwSeq}`, text, starred, locked });
+const seedKeywords = () => [
+  newKeyword(LOCKED_KEYWORD, true, true),
+  ...SUGGESTED_KEYWORDS.map((t) => newKeyword(t, false)),
+];
+// required first (Dynamics 365 leads), then starred, then suggestions; stable within a group
+const orderKeywords = (list) =>
+  [...list].sort((a, b) => b.locked - a.locked || b.starred - a.starred);
+const countStarred = (list) => list.filter((k) => k.starred).length;
+
+/* ── FLIP (First, Last, Invert, Play) for the keyword pills ──────────────────
+ * Call capture() right before a state change: it records where every pill is
+ * (First). After React commits, the layout effect measures the new spots
+ * (Last), translates each pill back (Invert) and animates the transform to 0
+ * (Play). Removed pills are cloned into an overlay and faded out; new pills
+ * listed in `enter` morph out of the keyword input from where their text was.
+ * ------------------------------------------------------------------------- */
+const MOVE_EASE = 'cubic-bezier(.2,.8,.2,1)';
+const MORPH_EASE = 'cubic-bezier(.3,1.25,.45,1)';
+const canAnimate = () =>
+  typeof window !== 'undefined' &&
+  typeof Element !== 'undefined' &&
+  typeof Element.prototype.animate === 'function' &&
+  !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+function popStar(pill) {
+  if (!pill || !canAnimate()) return;
+  pill.querySelector('.rfpd-pill-star svg')?.animate(
+    [{ transform: 'scale(1)' }, { transform: 'scale(1.5) rotate(-12deg)' }, { transform: 'scale(.9)' }, { transform: 'none' }],
+    { duration: 460, easing: 'ease-out' }
+  );
+  pill.querySelector('.rfpd-pill-burst')?.animate(
+    [{ opacity: 0.7, transform: 'scale(.5)' }, { opacity: 0, transform: 'scale(1.9)' }],
+    { duration: 480, easing: 'ease-out' }
+  );
+}
+
+function shakePill(pill) {
+  if (!pill || !canAnimate()) return;
+  pill.animate(
+    [{ transform: 'none' }, { transform: 'translateX(-5px)' }, { transform: 'translateX(4px)' },
+     { transform: 'translateX(-2px)' }, { transform: 'none' }],
+    { duration: 360 }
+  );
+}
+
+// The pill starts exactly where its text sat in the input, then grows into a pill.
+function morphIn(el, last, src) {
+  const textEl = el.querySelector('.rfpd-pill-text');
+  if (!textEl) return;
+  const t = textEl.getBoundingClientRect();
+  const offX = t.left - last.left;
+  const k = src.fontPx / (parseFloat(getComputedStyle(textEl).fontSize) || src.fontPx);
+  const sx = src.left - last.left - offX * k;
+  const sy = src.top + src.height / 2 - (last.top + last.height / 2);
+  const rightCrop = Math.max(0, last.width - offX - t.width);
+  const duration = 620;
+  el.classList.add('is-new');
+  const a = el.animate(
+    [
+      {
+        transform: `translate(${sx}px,${sy}px) scale(${k})`,
+        backgroundColor: 'transparent',
+        borderColor: 'transparent',
+        color: T.text,
+        clipPath: `inset(0 ${rightCrop}px 0 ${offX}px round 999px)`,
+      },
+      {
+        offset: 0.45,
+        transform: `translate(${sx * 0.4}px,${sy * 0.45 - 10}px) scale(${(k + 1.08) / 2})`,
+        clipPath: `inset(0 ${rightCrop * 0.5}px 0 ${offX * 0.5}px round 999px)`,
+      },
+      { transform: 'none', clipPath: 'inset(0 0 0 0 round 999px)' },
+    ],
+    { duration, delay: src.delay, easing: MORPH_EASE, fill: 'backwards' }
+  );
+  el.querySelectorAll('.rfpd-pill-star,.rfpd-pill-x').forEach((b) =>
+    b.animate([{ opacity: 0, transform: 'scale(.4)' }, { opacity: 1, transform: 'none' }], {
+      duration: 260,
+      delay: src.delay + duration * 0.55,
+      easing: MORPH_EASE,
+      fill: 'backwards',
+    })
+  );
+  a.onfinish = a.oncancel = () => el.classList.remove('is-new');
+}
+
+function useFlipList(listRef, exitRef, items) {
+  const snap = useRef(null);
+
+  const capture = useCallback(
+    ({ enter = {}, pop = [] } = {}) => {
+      const list = listRef.current;
+      const exitLayer = exitRef.current;
+      if (!list || !exitLayer) return;
+      const first = new Map();
+      list.querySelectorAll('[data-flip-id]').forEach((el) =>
+        first.set(el.dataset.flipId, { el, rect: el.getBoundingClientRect() })
+      );
+      snap.current = { first, wrap: exitLayer.getBoundingClientRect(), enter, pop };
+    },
+    [listRef, exitRef]
+  );
+
+  useLayoutEffect(() => {
+    const s = snap.current;
+    snap.current = null;
+    const list = listRef.current;
+    const exitLayer = exitRef.current;
+    if (!s || !list || !exitLayer) return;
+    const now = new Map();
+    list.querySelectorAll('[data-flip-id]').forEach((el) => now.set(el.dataset.flipId, el));
+    if (!canAnimate()) return;
+
+    // removed pills: a clone fades out where the pill was, while the rest close the gap
+    s.first.forEach(({ el, rect }, id) => {
+      if (now.has(id)) return;
+      const ghost = el.cloneNode(true);
+      ghost.removeAttribute('data-flip-id');
+      Object.assign(ghost.style, {
+        position: 'absolute',
+        margin: '0',
+        left: `${rect.left - s.wrap.left}px`,
+        top: `${rect.top - s.wrap.top}px`,
+        width: `${rect.width}px`,
+      });
+      exitLayer.appendChild(ghost);
+      ghost.animate(
+        [{ opacity: 1, transform: 'scale(1)' }, { opacity: 0, transform: 'scale(.6)' }],
+        { duration: 240, easing: 'cubic-bezier(.4,0,1,1)', fill: 'forwards' }
+      ).onfinish = () => ghost.remove();
+    });
+
+    let fresh = 0;
+    now.forEach((el, id) => {
+      el.getAnimations().forEach((a) => a.cancel()); // interrupt mid-flight moves
+      const last = el.getBoundingClientRect();
+      const f = s.first.get(id);
+      if (f) {
+        const dx = f.rect.left - last.left;
+        const dy = f.rect.top - last.top;
+        if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+          el.animate([{ transform: `translate(${dx}px,${dy}px)` }, { transform: 'none' }], {
+            duration: 420,
+            easing: MOVE_EASE,
+          });
+        }
+      } else if (s.enter[id]) {
+        morphIn(el, last, s.enter[id]);
+      } else {
+        el.animate([{ opacity: 0, transform: 'scale(.7)' }, { opacity: 1, transform: 'none' }], {
+          duration: 320,
+          delay: fresh++ * 45,
+          easing: MORPH_EASE,
+          fill: 'backwards',
+        });
+      }
+    });
+    s.pop.forEach((id) => popStar(now.get(id)));
+  }, [items, listRef, exitRef]);
+
+  return capture;
+}
 
 /* ── data ────────────────────────────────────────────────────────────────────
  * Connections and rows come from the Dynamics 365 lead radar API
@@ -340,6 +522,36 @@ const CSS = `
 .rfpd-add:hover{border-color:${T.primary};color:${T.primary};background:#EFF6FF;}
 .rfpd-add:disabled{opacity:.4;cursor:not-allowed;}
 
+/* keyword pills (FLIP-animated, see useFlipList) */
+.rfpd-pillhead{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:14px 0 8px;font-size:11.5px;color:${T.muted};}
+.rfpd-pillhead svg{color:${T.primary};flex:none;}
+.rfpd-pillhead-dot{width:3px;height:3px;border-radius:50%;background:#94A3B8;}
+.rfpd-pillrail{position:relative;}
+.rfpd-pills{display:flex;flex-wrap:wrap;gap:7px;}
+.rfpd-pillexit{position:absolute;inset:0;pointer-events:none;}
+.rfpd-pill{position:relative;display:inline-flex;align-items:center;gap:6px;height:29px;padding:0 6px 0 5px;
+  max-width:100%;border-radius:999px;border:1px solid ${T.border};background:#F8FAFC;color:${T.muted};
+  font-size:12.5px;font-weight:500;transform-origin:0 50%;
+  transition:background-color .22s,border-color .22s,color .22s;}
+.rfpd-pill.is-on{background:#EFF6FF;border-color:#BFDBFE;color:${T.secondary};}
+.rfpd-pill.is-locked{background:${T.primary};border-color:${T.primary};color:#fff;padding-right:10px;}
+.rfpd-pill.is-new{z-index:5;}
+.rfpd-pill-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}
+.rfpd-pill-star,.rfpd-pill-x{display:grid;place-items:center;flex:none;border:0;padding:0;
+  background:transparent;color:#94A3B8;border-radius:50%;cursor:pointer;transition:background-color .12s,color .12s;}
+.rfpd-pill-star{position:relative;width:20px;height:20px;}
+.rfpd-pill-star:hover{color:${T.primary};background:#DBEAFE;}
+.rfpd-pill.is-on .rfpd-pill-star{color:${T.primary};}
+.rfpd-pill.is-locked .rfpd-pill-star{color:#fff;cursor:default;}
+.rfpd-pill.is-locked .rfpd-pill-star:hover{background:rgba(255,255,255,.18);}
+.rfpd-pill-burst{position:absolute;inset:0;border-radius:50%;border:2px solid ${T.primary};opacity:0;pointer-events:none;}
+.rfpd-pill-x{width:17px;height:17px;}
+.rfpd-pill-x:hover{background:#DBEAFE;color:${T.secondary};}
+.rfpd-pill-req{font-size:10px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;opacity:.85;}
+.rfpd-kwnote{min-height:18px;margin-top:8px;font-size:12px;color:${T.muted};}
+.rfpd-kwnote.is-warn{color:#B45309;}
+@media (prefers-reduced-motion:reduce){.rfpd-pill{transition:none;}}
+
 /* connections */
 .rfpd-sel{position:relative;}
 .rfpd-trigger{display:flex;align-items:center;gap:10px;width:100%;min-height:46px;padding:8px 12px;
@@ -559,10 +771,21 @@ const CSS = `
 /* ── component ────────────────────────────────────────────────────────────── */
 export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   /* keywords */
-  const [keywords, setKeywords] = useState([]);
+  const [keywords, setKeywords] = useState(seedKeywords);
   const [draft, setDraft] = useState('');
   const [kwFocus, setKwFocus] = useState(false);
+  const [kwNote, setKwNote] = useState(null); // { text, warn }
   const kwInputRef = useRef(null);
+  const pillListRef = useRef(null);
+  const pillExitRef = useRef(null);
+  const measureRef = useRef(null);
+  const orderedKeywords = useMemo(() => orderKeywords(keywords), [keywords]);
+  const requiredKeywords = useMemo(
+    () => orderedKeywords.filter((k) => k.starred).map((k) => k.text),
+    [orderedKeywords]
+  );
+  const atKeywordCap = requiredKeywords.length >= MAX_KEYWORDS;
+  const captureFlip = useFlipList(pillListRef, pillExitRef, keywords);
 
   /* connections (GET /dynamic365/connections) */
   const [sourceGroups, setSourceGroups] = useState([]);
@@ -708,36 +931,105 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   }, [startedAt]);
 
   /* ---- keyword helpers ---- */
+  const pillEl = (id) => pillListRef.current?.querySelector(`[data-flip-id="${id}"]`);
+
+  // Typed keywords are added as required (starred). Each one morphs out of the input
+  // from the spot where its text was typed.
   const addKeywords = (raw) => {
-    const parts = String(raw)
-      .split(/[,\n;\t]/)
-      .map((p) => p.trim())
-      .filter(Boolean);
+    const src = String(raw);
+    const parts = [];
+    src.split(/[,\n;\t]/).reduce((pos, part) => {
+      const lead = part.length - part.trimStart().length;
+      const text = part.trim().replace(/\s+/g, ' ');
+      if (text) parts.push({ text, start: pos + lead });
+      return pos + part.length + 1;
+    }, 0);
     if (!parts.length) return;
-    setKeywords((prev) => {
-      const next = [...prev];
-      const seen = new Set(next.map((k) => k.toLowerCase()));
-      for (const p of parts) {
-        const key = p.toLowerCase();
-        if (seen.has(key) || next.length >= MAX_KEYWORDS) continue;
-        seen.add(key);
-        next.push(p);
+
+    const input = kwInputRef.current;
+    const ir = input?.getBoundingClientRect();
+    const cs = input ? getComputedStyle(input) : null;
+    if (!measureRef.current) measureRef.current = document.createElement('canvas').getContext('2d');
+    const ctx = measureRef.current;
+    if (ctx && cs) ctx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+
+    let next = keywords;
+    const enter = {};
+    const pop = [];
+    let added = 0;
+    let dupes = 0;
+    let capped = false;
+    for (const p of parts) {
+      const hit = next.find((k) => k.text.toLowerCase() === p.text.toLowerCase());
+      if (hit) {
+        dupes += 1;
+        if (hit.starred) {
+          pop.push(hit.id);
+        } else if (countStarred(next) < MAX_KEYWORDS) {
+          next = next.map((k) => (k.id === hit.id ? { ...k, starred: true } : k));
+          pop.push(hit.id);
+        } else capped = true;
+        continue;
       }
-      return next;
-    });
+      if (countStarred(next) >= MAX_KEYWORDS) {
+        capped = true;
+        break;
+      }
+      const kw = newKeyword(p.text, true);
+      next = [...next, kw];
+      if (ir && cs) {
+        const x = ctx ? ctx.measureText(src.slice(0, p.start)).width - (input.scrollLeft || 0) : 0;
+        enter[kw.id] = {
+          left: ir.left + Math.max(0, Math.min(x, ir.width - 24)),
+          top: ir.top,
+          height: ir.height,
+          fontPx: parseFloat(cs.fontSize) || 13.5,
+          delay: added * 70,
+        };
+      }
+      added += 1;
+    }
+
+    captureFlip({ enter, pop });
+    setKeywords(next === keywords ? [...next] : next);
     setDraft('');
+    if (capped) setKwNote({ text: `You can require up to ${MAX_KEYWORDS} keywords per search.`, warn: true });
+    else if (dupes && !added) setKwNote({ text: 'That keyword is already in the list. It is marked required now.' });
+    else setKwNote(null);
   };
 
-  const removeKeyword = (i) => setKeywords((prev) => prev.filter((_, idx) => idx !== i));
+  const removeKeyword = (id) => {
+    captureFlip();
+    setKeywords((prev) => prev.filter((k) => k.id !== id || k.locked));
+    setKwNote(null);
+  };
+
+  const toggleStar = (id) => {
+    const kw = keywords.find((k) => k.id === id);
+    if (!kw) return;
+    if (kw.locked) {
+      shakePill(pillEl(id));
+      setKwNote({ text: `${kw.text} is always required for this search.`, warn: true });
+      return;
+    }
+    if (!kw.starred && atKeywordCap) {
+      shakePill(pillEl(id));
+      setKwNote({ text: `You can require up to ${MAX_KEYWORDS} keywords per search.`, warn: true });
+      return;
+    }
+    captureFlip({ pop: kw.starred ? [] : [id] });
+    setKeywords((prev) => prev.map((k) => (k.id === id ? { ...k, starred: !k.starred } : k)));
+    setKwNote(null);
+  };
 
   const onKwKeyDown = (e) => {
     if (e.key === 'Enter' || e.key === ',' || e.key === 'Tab') {
-      if (!draft.trim()) return;
+      if (!draft.trim()) {
+        if (e.key !== 'Tab') e.preventDefault();
+        return;
+      }
       e.preventDefault();
       addKeywords(draft);
-    } else if (e.key === 'Backspace' && !draft && keywords.length) {
-      e.preventDefault();
-      removeKeyword(keywords.length - 1);
     }
   };
 
@@ -827,10 +1119,14 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
 
   /* ---- actions ---- */
   const unsearchable = allSources.filter((s) => !s.searchable).length;
-  const ready = keywords.length > 0 && selected.length > 0;
+  const ready = requiredKeywords.length > 0 && selected.length > 0;
+  const keywordsAtDefault =
+    keywords.length === SUGGESTED_KEYWORDS.length + 1 && requiredKeywords.length === 1;
 
   const reset = () => {
-    setKeywords([]);
+    captureFlip();
+    setKeywords(seedKeywords());
+    setKwNote(null);
     setDraft('');
     pick([]);
     setQuery('');
@@ -838,7 +1134,8 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
 
   const runSearch = async () => {
     if (!ready || running) return;
-    const payload = { keywords, sources: selected };
+    // only required (starred) keywords are searched; Dynamics 365 is always first
+    const payload = { keywords: requiredKeywords, sources: selected };
 
     // hand off to the host router when one is wired up, otherwise run it here
     if (onSearch) {
@@ -1121,7 +1418,15 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
               {report.searches?.length > 0 && (
                 <div style={{ marginTop: 2 }}>
                   {report.searches
-                    .map((s) => `${sourceById[s.channel]?.name || s.channel} “${s.keyword}”: ${s.error ? 'search failed' : `${s.found} found`}`)
+                    .map((s) => {
+                      const site = `${sourceById[s.channel]?.name || s.channel} “${s.keyword}”`;
+                      if (s.error) return `${site}: search failed`;
+                      // llm: the LLM picked the relevant ones out of what the site returned;
+                      // site: LLM off/unreachable, the site's own top results were taken as-is
+                      return s.checked_by === 'llm'
+                        ? `${site}: ${s.found} of ${s.candidates} judged relevant`
+                        : `${site}: ${s.found} found`;
+                    })
                     .join(' · ')}
                 </div>
               )}
@@ -1171,8 +1476,8 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
             <div className="rfpd-label">
               <Hash size={14} strokeWidth={2.2} />
               Keywords <span className="rfpd-req">*</span>
-              <span className="rfpd-count">
-                {keywords.length}/{MAX_KEYWORDS}
+              <span className="rfpd-count" title="Required keywords in this search">
+                {requiredKeywords.length}/{MAX_KEYWORDS}
               </span>
             </div>
             <p className="rfpd-hint">
@@ -1184,30 +1489,13 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
               className={`rfpd-kwbox${kwFocus ? ' is-focus' : ''}`}
               onClick={() => kwInputRef.current?.focus()}
             >
-              {keywords.map((kw, i) => (
-                <span className="rfpd-chip" key={`${kw}-${i}`}>
-                  <span>{kw}</span>
-                  <button
-                    type="button"
-                    className="rfpd-chip-x"
-                    aria-label={`Remove ${kw}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      removeKeyword(i);
-                    }}
-                  >
-                    <X size={11} strokeWidth={2.6} />
-                  </button>
-                </span>
-              ))}
-
               <input
                 ref={kwInputRef}
                 className="rfpd-kwinput"
                 value={draft}
-                placeholder={keywords.length ? 'Add another…' : 'e.g. data engineering, staffing'}
+                placeholder="e.g. Power BI, Dataverse"
                 aria-label="Add a keyword"
-                disabled={keywords.length >= MAX_KEYWORDS}
+                disabled={atKeywordCap}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={onKwKeyDown}
                 onPaste={onKwPaste}
@@ -1222,7 +1510,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                 <button
                   type="button"
                   className="rfpd-add"
-                  disabled={keywords.length >= MAX_KEYWORDS}
+                  disabled={atKeywordCap}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => addKeywords(draft)}
                 >
@@ -1230,6 +1518,66 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                   Add
                 </button>
               )}
+            </div>
+
+            <div className="rfpd-pillhead">
+              <Star size={11} fill="currentColor" strokeWidth={0} />
+              <span>Starred keywords are required and get searched</span>
+              <span className="rfpd-pillhead-dot" />
+              <span>Click a star to require a suggestion</span>
+            </div>
+            <div className="rfpd-pillrail">
+              <div className="rfpd-pills" ref={pillListRef} role="list" aria-label="Keywords">
+                {orderedKeywords.map((kw) => (
+                  <span
+                    key={kw.id}
+                    data-flip-id={kw.id}
+                    role="listitem"
+                    className={`rfpd-pill${kw.locked ? ' is-locked' : kw.starred ? ' is-on' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      className="rfpd-pill-star"
+                      aria-pressed={kw.starred}
+                      aria-label={
+                        kw.locked
+                          ? `${kw.text} is always required`
+                          : kw.starred
+                            ? `Stop requiring ${kw.text}`
+                            : `Require ${kw.text}`
+                      }
+                      title={
+                        kw.locked
+                          ? 'Always required'
+                          : kw.starred
+                            ? 'Required · click to make it a suggestion'
+                            : 'Click to require this keyword'
+                      }
+                      onClick={() => toggleStar(kw.id)}
+                    >
+                      <Star size={13} strokeWidth={2} fill={kw.starred ? 'currentColor' : 'none'} />
+                      <span className="rfpd-pill-burst" />
+                    </button>
+                    <span className="rfpd-pill-text">{kw.text}</span>
+                    {kw.locked ? (
+                      <span className="rfpd-pill-req">Required</span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="rfpd-pill-x"
+                        aria-label={`Remove ${kw.text}`}
+                        onClick={() => removeKeyword(kw.id)}
+                      >
+                        <X size={11} strokeWidth={2.6} />
+                      </button>
+                    )}
+                  </span>
+                ))}
+              </div>
+              <div className="rfpd-pillexit" ref={pillExitRef} aria-hidden="true" />
+            </div>
+            <div className={`rfpd-kwnote${kwNote?.warn ? ' is-warn' : ''}`} role="status" aria-live="polite">
+              {kwNote?.text || ''}
             </div>
           </section>
 
@@ -1405,7 +1753,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
               className="ha-btn ha-btn-secondary"
               style={{ height: 36, padding: '0 14px' }}
               onClick={reset}
-              disabled={!keywords.length && !selected.length}
+              disabled={keywordsAtDefault && !draft && !selected.length}
             >
               <RotateCcw size={14} strokeWidth={2.2} />
               Reset
