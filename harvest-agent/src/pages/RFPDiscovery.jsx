@@ -8,15 +8,17 @@
  *   Field 2 · Connections  grouped multi-select of the sites where governments
  *                          and companies publish RFPs
  *
- * API TODOs
- *   GET  /sources/rfp                  -> replace SOURCE_GROUPS with live rows
- *                                         from the `sources` table
- *   POST /harvest/rfp/search           -> { keywords: string[], sources: string[] }
- *                                         returns { runId }
- *   GET  /harvest/runs/{runId}         -> poll for harvest status
+ * API (Dynamics 365 lead radar, ai-harvest-agent/app/dynamic365/routes.py)
+ *   GET  /dynamic365/connections   -> the Connections picker
+ *   GET  /dynamic365/requests      -> table rows (?keywords=&sources=)
+ *   POST /dynamic365/runs          -> start a crawl { keywords, sources }; 409 while
+ *                                     another run is active (detail.run = that run)
+ *   GET  /dynamic365/runs[/{id}]   -> poll progress { status, done, total, current }
  */
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getD365Connections, getD365Requests, getD365Run, listD365Runs, startD365Run } from '../api';
+import { openInNewTab } from '../lib/openLink';
 import {
   Search,
   Plus,
@@ -47,467 +49,14 @@ const T = {
 
 const MAX_KEYWORDS = 25;
 
-/* ── connection catalogue ─────────────────────────────────────────────────────
- * `connected: true` marks a source that already has credentials / a harvester
- * configured. Everything else needs setup before a run will return rows.
- * TODO: API — GET /sources/rfp
+/* ── data ────────────────────────────────────────────────────────────────────
+ * Connections and rows come from the Dynamics 365 lead radar API
+ * (ai-harvest-agent/app/dynamic365). GET /dynamic365/connections returns
+ * [{ group, items: [{ id, name, domain, connected, … }] }] — the shape this
+ * picker renders — and GET /dynamic365/requests the table rows (row shape:
+ * discovery.py _tender_row / _signal_row).
  * ------------------------------------------------------------------------- */
-const SOURCE_GROUPS = [
-  {
-    group: 'Government · US Federal',
-    items: [
-      { id: 'sam-gov', name: 'SAM.gov', domain: 'sam.gov', connected: true },
-      { id: 'gsa-ebuy', name: 'GSA eBuy', domain: 'ebuy.gsa.gov' },
-    ],
-  },
-  {
-    group: 'Government · US State, Local & Education',
-    items: [
-      { id: 'bidnet-direct', name: 'BidNet Direct', domain: 'bidnetdirect.com', connected: true },
-      { id: 'demandstar', name: 'Euna OpenBid (DemandStar)', domain: 'demandstar.com' },
-      { id: 'periscope-s2g', name: 'Periscope S2G', domain: 'periscopeholdings.com' },
-      { id: 'bonfire', name: 'Bonfire', domain: 'bonfirehub.com' },
-      { id: 'ionwave', name: 'IonWave', domain: 'ionwave.net' },
-      { id: 'planetbids', name: 'PlanetBids', domain: 'planetbids.com' },
-      { id: 'opengov', name: 'OpenGov Procurement', domain: 'opengov.com' },
-      { id: 'public-purchase', name: 'Public Purchase', domain: 'publicpurchase.com' },
-      { id: 'vendor-registry', name: 'Vendor Registry', domain: 'vendorregistry.com' },
-    ],
-  },
-  {
-    group: 'Government · India',
-    items: [
-      { id: 'gem', name: 'Government e-Marketplace (GeM)', domain: 'gem.gov.in', connected: true },
-      { id: 'cppp', name: 'Central Public Procurement Portal', domain: 'eprocure.gov.in', connected: true },
-      { id: 'ireps', name: 'IREPS — Indian Railways', domain: 'ireps.gov.in' },
-      { id: 'tendertiger', name: 'TenderTiger', domain: 'tendertiger.com' },
-      { id: 'bidassist', name: 'BidAssist', domain: 'bidassist.com' },
-      { id: 'tender247', name: 'Tender247', domain: 'tender247.com' },
-    ],
-  },
-  {
-    group: 'Government · Europe & UK',
-    items: [
-      { id: 'ted-eu', name: 'TED — Tenders Electronic Daily', domain: 'ted.europa.eu', connected: true },
-      { id: 'eu-funding', name: 'EU Funding & Tenders Portal', domain: 'ec.europa.eu' },
-      { id: 'uk-fts', name: 'Find a Tender', domain: 'find-tender.service.gov.uk' },
-      { id: 'uk-cf', name: 'Contracts Finder', domain: 'gov.uk/contracts-finder' },
-      { id: 'boamp', name: 'BOAMP — France', domain: 'boamp.fr' },
-      { id: 'tenderned', name: 'TenderNed — Netherlands', domain: 'tenderned.nl' },
-    ],
-  },
-  {
-    group: 'Government · APAC, Canada & Middle East',
-    items: [
-      { id: 'canadabuys', name: 'CanadaBuys', domain: 'canadabuys.canada.ca' },
-      { id: 'merx', name: 'MERX', domain: 'merx.com' },
-      { id: 'austender', name: 'AusTender', domain: 'tenders.gov.au' },
-      { id: 'gebiz', name: 'GeBIZ — Singapore', domain: 'gebiz.gov.sg' },
-      { id: 'koneps', name: 'KONEPS — South Korea', domain: 'g2b.go.kr' },
-      { id: 'etimad', name: 'Etimad — Saudi Arabia', domain: 'tenders.etimad.sa' },
-    ],
-  },
-  {
-    group: 'Multilateral & Development',
-    items: [
-      { id: 'ungm', name: 'UN Global Marketplace', domain: 'ungm.org', connected: true },
-      { id: 'worldbank', name: 'World Bank Procurement', domain: 'projects.worldbank.org' },
-      { id: 'undb', name: 'UN Development Business', domain: 'devbusiness.un.org' },
-      { id: 'dgmarket', name: 'dgMarket', domain: 'dgmarket.com' },
-      { id: 'devex', name: 'Devex Funding', domain: 'devex.com' },
-      { id: 'adb', name: 'Asian Development Bank', domain: 'adb.org' },
-      { id: 'afdb', name: 'African Development Bank', domain: 'afdb.org' },
-    ],
-  },
-  {
-    group: 'Aggregators & Market Intelligence',
-    items: [
-      { id: 'govwin', name: 'Deltek GovWin IQ', domain: 'deltek.com' },
-      { id: 'govtribe', name: 'GovTribe', domain: 'govtribe.com' },
-      { id: 'highergov', name: 'HigherGov', domain: 'highergov.com' },
-      { id: 'bidprime', name: 'BidPrime', domain: 'bidprime.com' },
-      { id: 'instantmarkets', name: 'InstantMarkets', domain: 'instantmarkets.com' },
-      { id: 'govspend', name: 'GovSpend', domain: 'govspend.com' },
-      { id: 'bidbanana', name: 'Bid Banana', domain: 'bidbanana.com' },
-      { id: 'findrfp', name: 'FindRFP', domain: 'findrfp.com' },
-      { id: 'rfpmart', name: 'RFPMart', domain: 'rfpmart.com' },
-      { id: 'rfpdb', name: 'The RFP Database', domain: 'rfpdb.com' },
-      { id: 'openopps', name: 'Open Opps', domain: 'openopps.com' },
-    ],
-  },
-  {
-    group: 'Private & Enterprise',
-    items: [
-      { id: 'sap-discovery', name: 'SAP Business Network Discovery', domain: 'sap.com' },
-      { id: 'jaggaer', name: 'JAGGAER', domain: 'jaggaer.com' },
-      { id: 'proactis', name: 'Proactis', domain: 'proactis.com' },
-      { id: 'in-tend', name: 'In-tend', domain: 'in-tend.co.uk' },
-      { id: 'coupa', name: 'Coupa', domain: 'coupa.com' },
-      { id: 'constructconnect', name: 'ConstructConnect', domain: 'constructconnect.com' },
-    ],
-  },
-];
-
-const ALL_SOURCES = SOURCE_GROUPS.flatMap((g) => g.items);
-const SOURCE_BY_ID = Object.fromEntries(ALL_SOURCES.map((s) => [s.id, s]));
-const GROUP_BY_ID = Object.fromEntries(
-  SOURCE_GROUPS.flatMap((g) => g.items.map((i) => [i.id, g.group]))
-);
-
-/* ── demo results ─────────────────────────────────────────────────────────────
- * Stand-in for the harvester until POST /harvest/rfp/search is live. Rows are
- * derived deterministically from the keywords + selected sources, so the same
- * search always returns the same list.
- * TODO: API — delete this whole block once the endpoint returns real rows.
- * ------------------------------------------------------------------------- */
-const BUYERS = {
-  'Government · US Federal': {
-    loc: 'Washington, DC',
-    cur: 'USD',
-    locale: 'en-US',
-    orgs: [
-      'U.S. General Services Administration',
-      'Department of Veterans Affairs',
-      'Department of Transportation',
-      'Defense Logistics Agency',
-      'Department of Energy',
-    ],
-  },
-  'Government · US State, Local & Education': {
-    loc: 'Austin, TX',
-    cur: 'USD',
-    locale: 'en-US',
-    orgs: [
-      'State of Texas — DIR',
-      'City of Phoenix',
-      'Los Angeles Unified School District',
-      'King County, WA',
-      'University of Michigan',
-    ],
-  },
-  'Government · India': {
-    loc: 'New Delhi, IN',
-    cur: 'INR',
-    locale: 'en-IN',
-    orgs: [
-      'Ministry of Electronics & IT',
-      'NTPC Limited',
-      'Indian Railways — CRIS',
-      'Airports Authority of India',
-      'State Bank of India',
-    ],
-  },
-  'Government · Europe & UK': {
-    loc: 'Brussels, BE',
-    cur: 'EUR',
-    locale: 'en-IE',
-    orgs: [
-      'European Commission — DG CONNECT',
-      'NHS England',
-      'Deutsche Bahn AG',
-      'City of Amsterdam',
-      'Nordic Council of Ministers',
-    ],
-  },
-  'Government · APAC, Canada & Middle East': {
-    loc: 'Singapore, SG',
-    cur: 'USD',
-    locale: 'en-US',
-    orgs: [
-      'Shared Services Canada',
-      'GovTech Singapore',
-      'Services Australia',
-      'Saudi Data & AI Authority',
-      'Dubai Digital Authority',
-    ],
-  },
-  'Multilateral & Development': {
-    loc: 'Remote / Global',
-    cur: 'USD',
-    locale: 'en-US',
-    orgs: ['UNDP', 'UNICEF Supply Division', 'World Bank Group', 'Asian Development Bank', 'WFP'],
-  },
-  'Aggregators & Market Intelligence': {
-    loc: 'Multiple locations',
-    cur: 'USD',
-    locale: 'en-US',
-    orgs: [
-      'Metro Water District',
-      'Regional Transit Authority',
-      'County of Marin',
-      'Statewide Purchasing Co-op',
-      'Community College District',
-    ],
-  },
-  'Private & Enterprise': {
-    loc: 'Bengaluru, IN',
-    cur: 'USD',
-    locale: 'en-US',
-    orgs: ['Unilever', 'Siemens AG', 'HSBC Technology', 'A.P. Moller — Maersk', 'Johnson Controls'],
-  },
-};
-
-const PROGRAMS = [
-  'enterprise data platform',
-  'citizen services portal',
-  'cloud migration programme',
-  'workforce augmentation',
-  'analytics modernisation',
-  'legacy system replacement',
-  'digital transformation programme',
-];
-
-const TITLE_TEMPLATES = [
-  (k, p) => `${cap(k)} services for ${p}`,
-  (k, p) => `Request for proposal — ${k} for ${p}`,
-  (k) => `${cap(k)} consulting and implementation services`,
-  (k, p) => `Framework agreement for ${k} (${p})`,
-  (k) => `${cap(k)} support and managed services`,
-  (k, p) => `${cap(p)}: ${k} partner selection`,
-];
-
-const DOC_TYPES = ['RFP', 'RFQ', 'EOI', 'Tender', 'RFI'];
-
-function cap(s) {
-  return s.charAt(0).toUpperCase() + s.slice(1);
-}
-
-function hash(str) {
-  let h = 2166136261;
-  for (let i = 0; i < str.length; i += 1) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-}
-
-/* Real solicitations captured 17 Dec 2026 — used so the list looks like the real
- * feed. Dates and reference numbers are as published; anything not published is
- * left null rather than invented. */
-const SEED_RESULTS = [
-  {
-    id: 'evamosc',
-    type: 'RFP',
-    title: 'EVAMOSC Support Services — enterprise cost analytics and data platform',
-    buyer: 'Washington Headquarters Services',
-    location: 'Washington, DC',
-    sourceName: 'SAM.gov',
-    ref: 'HQ003427RE003',
-    posted: '2026-12-16',
-    due: null,
-    value: 100000000,
-    currency: 'USD',
-    locale: 'en-US',
-    // Published WHS point of contact for the EVAMOSC procurement (Acquisition
-    // Directorate, Alexandria VA). No phone is published alongside it.
-    contactName: 'Ronica L. Shelton, Contracting Officer',
-    email: 'ronica.l.shelton.civ@mail.mil',
-    phone: null,
-    tags: ['data', 'data engineering', 'analytics', 'data platform', 'business intelligence', 'database'],
-  },
-  {
-    id: 'reclamation-tsc',
-    type: 'RFQ',
-    title: 'IT TSC — Data Analytics and Services',
-    buyer: 'Bureau of Reclamation (Dept. of the Interior)',
-    location: 'Denver, CO',
-    sourceName: 'SAM.gov',
-    ref: '140RR027Q0029',
-    posted: '2026-11-26',
-    due: '2026-12-01',
-    value: null,
-    currency: 'USD',
-    locale: 'en-US',
-    tags: ['data', 'analytics', 'data engineering', 'it services'],
-  },
-  {
-    id: 'cdw-hydra',
-    type: 'RFP',
-    title: 'Compliance Data Warehouse, Analytics, Geospatial Services and Operational Support',
-    buyer: 'US federal agency',
-    location: 'United States',
-    sourceName: 'SAM.gov',
-    ref: null,
-    posted: '2026-11-18',
-    due: '2026-11-30',
-    value: null,
-    currency: 'USD',
-    locale: 'en-US',
-    tags: ['data', 'data warehouse', 'analytics', 'data engineering', 'geospatial'],
-  },
-  {
-    id: 'gpa-bi',
-    type: 'RFP',
-    title: 'Business Intelligence and Data Analytic Solution',
-    buyer: '1GPA Cooperative',
-    location: 'Arizona',
-    sourceName: 'RFPMart',
-    ref: 'SW-120651',
-    posted: null,
-    due: '2026-12-09',
-    value: null,
-    currency: 'USD',
-    locale: 'en-US',
-    tags: ['business intelligence', 'analytics', 'data', 'visualization'],
-  },
-  {
-    id: 'ontario-asset',
-    type: 'Tender',
-    title: 'Asset Data Information Services',
-    buyer: 'Government authority — Ontario',
-    location: 'Ontario, Canada',
-    sourceName: 'RFPMart',
-    ref: 'DRA-12211',
-    posted: '2026-11-21',
-    due: '2026-12-18',
-    value: null,
-    currency: 'USD',
-    locale: 'en-US',
-    tags: ['data', 'asset data', 'data engineering'],
-  },
-  {
-    id: 'ny-traffic',
-    type: 'RFP',
-    title: 'Traffic Data Collection System',
-    buyer: 'Government authority — New York',
-    location: 'New York',
-    sourceName: 'RFPMart',
-    ref: 'DRA-12207',
-    posted: '2026-11-20',
-    due: '2026-12-18',
-    value: null,
-    currency: 'USD',
-    locale: 'en-US',
-    tags: ['data', 'data collection', 'analytics'],
-  },
-  {
-    id: 'richland-analytical',
-    type: 'RFP',
-    title: 'Accredited Analytical Services',
-    buyer: 'Government authority — Richland, WA',
-    location: 'Richland, WA',
-    sourceName: 'RFPMart',
-    ref: 'DRA-12208',
-    posted: '2026-11-21',
-    due: '2026-12-03',
-    value: null,
-    currency: 'USD',
-    locale: 'en-US',
-    tags: ['analytics', 'analytical', 'data'],
-  },
-  {
-    id: 'dc-temp-staffing',
-    type: 'RFP',
-    title: 'Temporary Staffing Agency Services',
-    buyer: 'Government authority — Washington, DC',
-    location: 'Washington, DC',
-    sourceName: 'RFPMart',
-    ref: 'STAFF-17182',
-    posted: null,
-    due: '2026-12-18',
-    value: null,
-    currency: 'USD',
-    locale: 'en-US',
-    tags: ['staffing', 'recruitment', 'staff augmentation', 'temporary staffing', 'hiring'],
-  },
-  {
-    id: 'carlsbad-it-staffing',
-    type: 'RFP',
-    title: 'IT Technician Staffing Services',
-    buyer: 'Government authority — Carlsbad, NM',
-    location: 'Carlsbad, NM',
-    sourceName: 'RFPMart',
-    ref: 'STAFF-17159',
-    posted: null,
-    due: '2026-12-01',
-    value: null,
-    currency: 'USD',
-    locale: 'en-US',
-    tags: ['staffing', 'it staffing', 'recruitment', 'staff augmentation'],
-  },
-  {
-    id: 'nysits-temp-it',
-    type: 'RFP',
-    title: 'Temporary IT Staffing Services: Software Developers and Project Managers',
-    buyer: 'New York State Office of Information Technology Services',
-    location: 'New York, NY',
-    sourceName: 'BidSparq',
-    ref: null,
-    posted: null,
-    due: null,
-    value: null,
-    currency: 'USD',
-    locale: 'en-US',
-    tags: ['staffing', 'it staffing', 'software development', 'recruitment', 'project management'],
-  },
-  {
-    id: 'mcts-staffing',
-    type: 'RFP',
-    title: 'IT Staffing Services — direct hire placement, task-order basis',
-    buyer: 'Milwaukee County Transit System',
-    location: 'Wisconsin',
-    sourceName: 'BidNet Direct',
-    ref: 'RFP-26-005-BA-C',
-    posted: '2026-07-03',
-    due: null,
-    value: null,
-    currency: 'USD',
-    locale: 'en-US',
-    tags: ['staffing', 'it staffing', 'recruitment', 'direct hire'],
-  },
-  {
-    id: 'es-data-governance',
-    type: 'Tender',
-    title: 'Services Associated With Data Governance And Data Analytics Factory',
-    buyer: 'Spanish contracting authority',
-    location: 'Spain',
-    sourceName: 'TED — Tenders Electronic Daily',
-    ref: null,
-    posted: '2026-11-04',
-    due: '2026-11-19',
-    value: null,
-    currency: 'EUR',
-    locale: 'en-IE',
-    tags: ['data', 'data governance', 'analytics', 'data engineering'],
-  },
-  {
-    id: 'audit-analytics-sw',
-    type: 'Tender',
-    title: 'Supply of Audit, Risk and Compliance Related and Data Analytics Software',
-    buyer: 'Public contracting authority',
-    location: 'European Union',
-    sourceName: 'TED — Tenders Electronic Daily',
-    ref: null,
-    posted: '2026-11-04',
-    due: '2026-12-06',
-    value: null,
-    currency: 'EUR',
-    locale: 'en-IE',
-    tags: ['analytics', 'data', 'software', 'compliance'],
-  },
-  {
-    id: 'valencia-oracle',
-    type: 'Tender',
-    title: 'Oracle Analytics and Data Integrator Licences',
-    buyer: 'Empresa Municipal de Transports de València',
-    location: 'Valencia, Spain',
-    sourceName: 'TED — Tenders Electronic Daily',
-    ref: null,
-    posted: '2026-11-19',
-    due: '2026-12-03',
-    value: null,
-    currency: 'EUR',
-    locale: 'en-IE',
-    tags: ['analytics', 'data', 'data integration', 'oracle', 'etl'],
-  },
-];
-
-const matchesKeyword = (row, kw) => {
-  const k = kw.trim().toLowerCase();
-  if (!k) return false;
-  if (row.title.toLowerCase().includes(k)) return true;
-  return row.tags.some((t) => t.includes(k) || k.includes(t));
-};
+const POLL_MS = 2000;
 
 /** Days until a deadline; null when the notice has no published closing date. */
 const daysUntil = (iso) =>
@@ -519,71 +68,6 @@ const openRank = (row) => {
   if (d === null) return 1;
   return d < 0 ? 2 : 0;
 };
-
-function buildResults(keywords, sourceIds, max = 12) {
-  if (!keywords.length || !sourceIds.length) return [];
-  const buckets = new Map(keywords.map((k) => [k, []]));
-
-  /* 1 · real listings that match a keyword */
-  SEED_RESULTS.forEach((row) => {
-    const hit = keywords.find((kw) => matchesKeyword(row, kw));
-    if (!hit) return;
-    const seed = hash(row.id + hit);
-    buckets.get(hit).push({ ...row, keyword: hit, match: 74 + (seed % 26), sample: false });
-  });
-
-  /* 2 · generated rows so every keyword comes back with something */
-  keywords.forEach((kw, ki) => {
-    const bucket = buckets.get(kw);
-    const want = Math.min(sourceIds.length, bucket.length ? 1 : 3);
-    for (let i = 0; i < want; i += 1) {
-      const srcId = sourceIds[(ki + i * 2) % sourceIds.length];
-      const src = SOURCE_BY_ID[srcId];
-      const meta = BUYERS[GROUP_BY_ID[srcId]] ?? BUYERS['Government · US Federal'];
-      const seed = hash(`${kw}|${srcId}|${i}`);
-      const program = PROGRAMS[(seed >>> 3) % PROGRAMS.length];
-      const dueIn = 6 + (seed % 48);
-      bucket.push({
-        id: `gen-${srcId}-${ki}-${i}`,
-        type: DOC_TYPES[(seed >>> 9) % DOC_TYPES.length],
-        title: TITLE_TEMPLATES[seed % TITLE_TEMPLATES.length](kw, program),
-        buyer: meta.orgs[(seed >>> 6) % meta.orgs.length],
-        location: meta.loc,
-        sourceName: src?.name ?? srcId,
-        ref: null,
-        posted: null,
-        due: new Date(Date.now() + dueIn * 864e5).toISOString().slice(0, 10),
-        value: ((seed % 90) + 10) * 10000 * (meta.cur === 'INR' ? 80 : 1),
-        currency: meta.cur,
-        locale: meta.locale,
-        keyword: kw,
-        match: 71 + (seed % 24),
-        sample: true,
-        // reserved example.gov / 555-01xx so filler contacts can never be
-        // mistaken for a real buyer's details
-        contactName: 'Contracting office',
-        email: `procurement@${srcId}.example.gov`,
-        phone: seed % 3 ? `+1 555-01${String(10 + (seed % 90)).slice(0, 2)}` : null,
-      });
-    }
-  });
-
-  /* 3 · best of each keyword first, round-robin so none gets crowded out */
-  buckets.forEach((b) => b.sort((a, c) => openRank(a) - openRank(c) || c.match - a.match));
-  const out = [];
-  for (let i = 0; out.length < max; i += 1) {
-    let added = false;
-    for (const kw of keywords) {
-      const row = buckets.get(kw)[i];
-      if (!row) continue;
-      out.push(row);
-      added = true;
-      if (out.length >= max) break;
-    }
-    if (!added) break;
-  }
-  return out;
-}
 
 const fmtMoney = (v, cur, locale) =>
   new Intl.NumberFormat(locale, {
@@ -709,15 +193,6 @@ function Facet({ id, label, options, selected, openId, setOpenId, onPick, single
 }
 
 /* ── requests table ───────────────────────────────────────────────────────── */
-/** The listings the page opens with, before any search has run. */
-function initialRequests() {
-  return SEED_RESULTS.map((row) => ({
-    ...row,
-    keyword: row.tags?.[0] ?? '',
-    match: 74 + (hash(row.id) % 26),
-    sample: false,
-  }));
-}
 
 const PILL = { display: 'inline-block', padding: '2px 9px', borderRadius: 6, fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap' };
 const DUE_TONE = {
@@ -729,7 +204,14 @@ const DUE_TONE = {
 
 function dueBadge(row) {
   const left = daysUntil(row.due);
-  if (left === null) return { tone: 'tbc', text: 'TBC' };
+  // News / forum signals rarely carry a deadline; that is not "to be confirmed".
+  if (left === null) return { tone: 'tbc', text: row.lead_kind === 'signal' ? '—' : 'TBC' };
+  // Renewal rows: `due` is when the contract is next expected to be competed.
+  if (row.dueKind === 'renewal') {
+    return left < 0
+      ? { tone: 'closed', text: `Term ended ${fmtDate(row.due)}` }
+      : { tone: left <= 180 ? 'soon' : 'ok', text: `Renews ${fmtDate(row.due)}` };
+  }
   if (left < 0) return { tone: 'closed', text: `Closed ${fmtDate(row.due)}` };
   if (left <= 7) return { tone: 'soon', text: `${fmtDate(row.due)} · ${left}d left` };
   return { tone: 'ok', text: fmtDate(row.due) };
@@ -778,7 +260,11 @@ function RequestTr({ row, onOpen }) {
         {row.value ? fmtMoney(row.value, row.currency, row.locale) : '—'}
       </td>
       <td className="ha-td"><span style={{ ...PILL, ...DUE_TONE[due.tone] }}>{due.text}</span></td>
-      <td className="ha-td"><span style={{ ...PILL, ...matchTone(row.match) }}>{row.match}%</span></td>
+      <td className="ha-td">
+        <span style={{ ...PILL, ...matchTone(row.match) }} title={(row.reasons || []).join('\n') || undefined}>
+          {row.match}%
+        </span>
+      </td>
       <td className="ha-td" style={{ fontSize: 12.5 }}>
         {row.contactName && <div style={{ color: T.text, marginBottom: 3 }}>{row.contactName}</div>}
         {row.email && (
@@ -917,6 +403,12 @@ const CSS = `
 .rfpd-foot{display:flex;align-items:center;gap:12px;margin-top:28px;padding-top:20px;
   border-top:1px solid ${T.border};}
 .rfpd-warn{display:flex;align-items:center;gap:6px;font-size:12px;color:${T.accent};}
+.rfpd-alert{display:flex;align-items:center;gap:8px;padding:10px 14px;border:1px solid #FECACA;
+  background:#FEF2F2;color:#991B1B;border-radius:8px;font-size:13px;}
+.rfpd-alert span{flex:1;}
+.rfpd-scope{display:flex;align-items:center;gap:8px;padding:10px 14px;border:1px solid #BFDBFE;
+  background:#EFF6FF;color:${T.secondary};border-radius:8px;font-size:13px;}
+.rfpd-scope span{flex:1;}
 .rfpd-spacer{flex:1;}
 .rfpd-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:38px;
   padding:0 16px;border-radius:8px;font-family:inherit;font-size:13.5px;font-weight:600;
@@ -1072,19 +564,34 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   const [kwFocus, setKwFocus] = useState(false);
   const kwInputRef = useRef(null);
 
-  /* connections */
-  const [selected, setSelected] = useState(['sam-gov', 'ted-eu']);
+  /* connections (GET /dynamic365/connections) */
+  const [sourceGroups, setSourceGroups] = useState([]);
+  const [selected, setSelected] = useState([]);
+  // Once the user edits the selection, a late connections load must not reset it.
+  const pickedRef = useRef(false);
+  const pick = (updater) => {
+    pickedRef.current = true;
+    setSelected(updater);
+  };
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
   const selRef = useRef(null);
   const listRef = useRef(null);
   const searchRef = useRef(null);
+  const allSources = useMemo(() => sourceGroups.flatMap((g) => g.items), [sourceGroups]);
+  const sourceById = useMemo(() => Object.fromEntries(allSources.map((s) => [s.id, s])), [allSources]);
 
-  /* results + run timer */
+  /* results + the backend run being followed */
   const [view, setView] = useState('results'); // results (landing list) | search (new request)
-  const [phase, setPhase] = useState('done'); // idle | loading | done
-  const [results, setResults] = useState(initialRequests);
+  const [loadingRows, setLoadingRows] = useState(true);
+  const [loadError, setLoadError] = useState(null);
+  const [run, setRun] = useState(null); // GET /dynamic365/runs/{id} while status === 'running'
+  const [lastRun, setLastRun] = useState(null); // the most recent finished run (report under the table)
+  // What the table shows: null = every saved lead; { keywords, sources } = what a search found.
+  const [scope, setScope] = useState(null);
+  const [runError, setRunError] = useState(null);
+  const [results, setResults] = useState([]);
   const [sortBy, setSortBy] = useState('match'); // match | due
   const [fSources, setFSources] = useState([]);
   const [fKinds, setFKinds] = useState([]);
@@ -1093,11 +600,112 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   const [fContact, setFContact] = useState('any');
   const [openFacet, setOpenFacet] = useState(null);
   const [elapsed, setElapsed] = useState(0);
-  const [runMs, setRunMs] = useState(0);
-  const [runPlan, setRunPlan] = useState({ sources: 0, duration: 1 });
-  const tickRef = useRef(null);
-  const runToken = useRef(0);
-  const running = phase === 'loading';
+  const running = Boolean(run);
+
+  /* ---- data loading ---- */
+  const loadAll = useCallback(async () => {
+    setLoadingRows(true);
+    setLoadError(null);
+    try {
+      const [groups, rows, runs] = await Promise.all([
+        getD365Connections(),
+        getD365Requests(),
+        listD365Runs().catch(() => []),
+      ]);
+      setSourceGroups(groups);
+      setResults(rows);
+      if (!pickedRef.current) {
+        // only sites with a keyword search can be part of a search run
+        setSelected(groups.flatMap((g) => g.items).filter((s) => s.searchable).map((s) => s.id));
+      }
+      // Re-attach to a search still running on the server (page reload, another tab).
+      const active = runs.find((r) => r.status === 'running');
+      if (active) setRun(active);
+    } catch (err) {
+      setLoadError(err.message || 'Could not load RFP Discovery data.');
+    } finally {
+      setLoadingRows(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadAll();
+  }, [loadAll]);
+
+  /* back from a search's results to every saved lead */
+  const showAll = async () => {
+    setScope(null);
+    clearFilters();
+    setLoadingRows(true);
+    try {
+      setResults(await getD365Requests());
+    } catch (err) {
+      setLoadError(err.message || 'Could not load RFP Discovery data.');
+    } finally {
+      setLoadingRows(false);
+    }
+  };
+
+  /* ---- follow a run: poll until it finishes, then pull the rows it saved ---- */
+  const runId = run?.id;
+  useEffect(() => {
+    if (!runId) return undefined;
+    let cancelled = false;
+    let timer = null;
+    const poll = async () => {
+      let r;
+      try {
+        r = await getD365Run(runId);
+      } catch (err) {
+        if (cancelled) return;
+        if (err.status === 404) {
+          // runs live in the API's memory, so a restart forgets them (and stops the crawl)
+          setRunError('The search was interrupted because the API restarted. Run it again.');
+          setRun(null);
+          return;
+        }
+        timer = setTimeout(poll, POLL_MS * 2); // transient error: keep following
+        return;
+      }
+      if (cancelled) return;
+      if (r.status === 'running') {
+        setRun(r);
+        timer = setTimeout(poll, POLL_MS);
+        return;
+      }
+      try {
+        // the leads this search found on those sites (server-side: rows tagged with the
+        // keywords whose site search returned them), not a text filter over saved leads
+        const found = r.keywords.length ? { keywords: r.keywords, sources: r.sources } : null;
+        const rows = await getD365Requests(found || {});
+        if (cancelled) return;
+        setScope(found);
+        setResults(rows);
+      } catch (err) {
+        if (!cancelled) setRunError(err.message || 'Could not load the search results.');
+      }
+      if (cancelled) return;
+      if (r.status === 'failed') setRunError(`The search failed: ${r.error || 'unknown error'}`);
+      setLastRun(r);
+      setRun(null);
+    };
+    timer = setTimeout(poll, POLL_MS);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [runId]);
+
+  /* run clock, from the server's start time so a re-attached run shows its real age */
+  const startedAt = run?.started_at;
+  useEffect(() => {
+    if (!startedAt) return undefined;
+    const t0 = Date.parse(startedAt);
+    const tick = () => setElapsed(Math.max(0, Date.now() - t0));
+    tick();
+    const id = setInterval(tick, 200);
+    return () => clearInterval(id);
+  }, [startedAt]);
 
   /* ---- keyword helpers ---- */
   const addKeywords = (raw) => {
@@ -1143,10 +751,10 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   /* ---- connection helpers ---- */
   const filteredGroups = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return SOURCE_GROUPS.map((g) => {
+    return sourceGroups.map((g) => {
       // Match the region/category only, not the "Government ·" prefix, so that
       // searching "gov" hits GovTribe and sam.gov rather than every gov group.
-      const scope = g.group.split('·').pop().trim().toLowerCase();
+      const groupScope = g.group.split('·').pop().trim().toLowerCase();
       return {
         group: g.group,
         items: q
@@ -1154,24 +762,28 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
               (s) =>
                 s.name.toLowerCase().includes(q) ||
                 s.domain.toLowerCase().includes(q) ||
-                scope.includes(q)
+                groupScope.includes(q)
             )
           : g.items,
       };
     }).filter((g) => g.items.length);
-  }, [query]);
+  }, [query, sourceGroups]);
 
   const flatItems = useMemo(() => filteredGroups.flatMap((g) => g.items), [filteredGroups]);
 
   useEffect(() => setActiveIdx(0), [query]);
 
-  const toggleSource = (id) =>
-    setSelected((prev) => (prev.includes(id) ? prev.filter((s) => s !== id) : [...prev, id]));
+  // A keyword search runs each site's own search, so sites without one can't be picked.
+  const toggleSource = (id) => {
+    if (!sourceById[id]?.searchable) return;
+    pick((prev) => (prev.includes(id) ? prev.filter((s) => s !== id) : [...prev, id]));
+  };
 
   const toggleGroup = (items) => {
-    const ids = items.map((i) => i.id);
+    const ids = items.filter((i) => i.searchable).map((i) => i.id);
+    if (!ids.length) return;
     const allOn = ids.every((id) => selected.includes(id));
-    setSelected((prev) =>
+    pick((prev) =>
       allOn ? prev.filter((id) => !ids.includes(id)) : [...new Set([...prev, ...ids])]
     );
   };
@@ -1214,14 +826,13 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   };
 
   /* ---- actions ---- */
-  const liveCount = selected.filter((id) => SOURCE_BY_ID[id]?.connected).length;
-  const needsSetup = selected.length - liveCount;
+  const unsearchable = allSources.filter((s) => !s.searchable).length;
   const ready = keywords.length > 0 && selected.length > 0;
 
   const reset = () => {
     setKeywords([]);
     setDraft('');
-    setSelected([]);
+    pick([]);
     setQuery('');
   };
 
@@ -1229,58 +840,39 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
     if (!ready || running) return;
     const payload = { keywords, sources: selected };
 
-    // hand off to the host router when one is wired up, otherwise show the
-    // results view below
-    // TODO: API — POST /harvest/rfp/search, then push /requests/{runId}
+    // hand off to the host router when one is wired up, otherwise run it here
     if (onSearch) {
       const handled = onSearch(payload);
       if (handled === true) return;
     }
 
-    // the run takes longer the more sources are in play
-    const duration = Math.min(6000, 900 + 450 * selected.length);
-    const started = Date.now();
-    const token = runToken.current + 1;
-    runToken.current = token;
-
-    setRunPlan({ sources: selected.length, duration });
-    setElapsed(0);
     clearFilters();
     setOpen(false);
-    setPhase('loading');
+    setRunError(null);
+    setElapsed(0);
     setView('results');
-
-    clearInterval(tickRef.current);
-    tickRef.current = setInterval(() => setElapsed(Date.now() - started), 90);
-
     try {
-      // Drive the bar off real per-source progress once the endpoint streams it.
-      await new Promise((r) => setTimeout(r, duration));
-      if (runToken.current !== token) return; // backed out mid-run
-      const found = buildResults(keywords, selected);
-      const ids = new Set(found.map((r) => r.id));
-      setResults((prev) => [...found, ...prev.filter((r) => !ids.has(r.id))]);
-    } finally {
-      if (runToken.current === token) {
-        clearInterval(tickRef.current);
-        setRunMs(Date.now() - started);
-        setPhase('done');
+      setRun(await startD365Run(payload));
+    } catch (err) {
+      // 409: one crawl at a time (one headless browser) — follow the one already going
+      const busy = err.status === 409 ? err.body?.detail?.run : null;
+      if (busy) {
+        setRun(busy);
+        setRunError('Another search was already running, so its progress is shown instead. Run yours when it finishes.');
+      } else {
+        setRunError(err.message || 'Could not start the search.');
       }
     }
   };
 
-  /* "Add" opens the request form; cancelling a run keeps the list as it was */
-  const openNewRequest = () => {
-    if (running) cancelRun();
-    setView('search');
+  /* "Add" opens the request form (Run search stays disabled while a run is going) */
+  const openNewRequest = () => setView('search');
+  // The backend has no cancel: the crawl finishes on the server and saves its rows;
+  // this only stops following it (reloading the page re-attaches).
+  const stopWatching = () => setRun(null);
+  const openSource = (row) => {
+    if (row.sourceUrl) openInNewTab(row.sourceUrl);
   };
-  const cancelRun = () => {
-    runToken.current += 1;
-    clearInterval(tickRef.current);
-    setPhase('done');
-  };
-
-  useEffect(() => () => clearInterval(tickRef.current), []);
 
   /* Escape closes the New request popup (the sources dropdown takes Escape first) */
   useEffect(() => {
@@ -1348,12 +940,14 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   const flip = (setter) => (value) =>
     setter((prev) => (prev.includes(value) ? prev.filter((v) => v !== value) : [...prev, value]));
 
-  /* run progress */
-  const pct = running ? Math.min(99, (elapsed / runPlan.duration) * 100) : 100;
-  const scanIdx = Math.min(selected.length - 1, Math.floor((pct / 100) * selected.length));
-  const scanningName = SOURCE_BY_ID[selected[scanIdx]]?.name;
-  // 1-based: the source being worked on right now
-  const scanned = running ? Math.min(runPlan.sources, scanIdx + 1) : runPlan.sources;
+  /* run progress — real per-page progress from GET /dynamic365/runs/{id} */
+  const runTotal = run?.total || 0;
+  const runDone = run?.done || 0;
+  // a sliver while pages are still being fetched (done stays 0 until extraction starts)
+  const pct = running ? Math.min(99, Math.max(3, runTotal ? (runDone / runTotal) * 100 : 0)) : 100;
+  const scanningName = run?.current;
+  const runChannels = run?.sources?.length || 0;
+  const report = lastRun?.report;
 
   /* ── requests list (landing page) ─────────────────────────────────────── */
   const listPage = (() => {
@@ -1369,15 +963,16 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
             <h1>RFP Discovery</h1>
             <p className="ha-sub">
               {running
-                ? `Running search across ${runPlan.sources} source${runPlan.sources === 1 ? '' : 's'}…`
+                ? `Running search across ${runChannels} connection${runChannels === 1 ? '' : 's'}…`
                 : `${results.length} business request${results.length === 1 ? '' : 's'} · ${allOpen} still open`}
             </p>
           </div>
           <div className="ha-pagehead-actions">
             {running && (
-              <button type="button" className="ha-btn ha-btn-secondary" onClick={cancelRun}
+              <button type="button" className="ha-btn ha-btn-secondary" onClick={stopWatching}
+                title="The search keeps running on the server and saves its results; reload the page to follow it again."
                 style={{ height: 34, padding: '0 14px' }}>
-                <X size={14} /> Cancel run
+                <X size={14} /> Stop watching
               </button>
             )}
             <button type="button" className="ha-btn ha-btn-primary" onClick={openNewRequest}
@@ -1412,8 +1007,37 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
               </div>
               <div className="rfpd-bar"><div className="rfpd-barfill" style={{ width: `${pct}%` }} /></div>
               <div className="rfpd-runmeta">
-                {scanned} of {runPlan.sources} sources · {keywords.join(', ')}
+                {runTotal
+                  ? `${runDone} of ${runTotal} result pages read`
+                  : 'Searching the sites…'}{' '}
+                · {(run.keywords || []).join(', ') || 'no keywords'}
               </div>
+            </div>
+          )}
+
+          {loadError && (
+            <div className="rfpd-alert">
+              <AlertCircle size={15} strokeWidth={2.2} />
+              <span>Could not load RFP Discovery data: {loadError}</span>
+              <button type="button" className="rfpd-fclear" onClick={loadAll}>Retry</button>
+            </div>
+          )}
+          {scope && !running && (
+            <div className="rfpd-scope">
+              <Search size={14} strokeWidth={2.4} />
+              <span>
+                {results.length} result{results.length === 1 ? '' : 's'} found by searching{' '}
+                {scope.sources.map((id) => sourceById[id]?.name || id).join(', ')} for{' '}
+                {scope.keywords.map((k) => `“${k}”`).join(', ')}
+              </span>
+              <button type="button" className="rfpd-fclear" onClick={showAll}>Show all saved leads</button>
+            </div>
+          )}
+          {runError && (
+            <div className="rfpd-alert">
+              <AlertCircle size={15} strokeWidth={2.2} />
+              <span>{runError}</span>
+              <button type="button" className="rfpd-fclear" onClick={() => setRunError(null)}>Dismiss</button>
             </div>
           )}
 
@@ -1460,28 +1084,64 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {running && [0, 1, 2].map((i) => <SkeletonTr key={i} cols={COLS} />)}
-                  {!running && sorted.length === 0 && (
+                  {(running || loadingRows) && [0, 1, 2].map((i) => <SkeletonTr key={i} cols={COLS} />)}
+                  {!running && !loadingRows && sorted.length === 0 && (
                     <tr><td className="ha-td" colSpan={COLS} style={{ textAlign: 'center', padding: '56px 16px', color: T.muted }}>
                       <Inbox size={30} color={T.primary} style={{ opacity: 0.5 }} />
                       <div style={{ margin: '10px 0 4px', fontWeight: 600, color: T.text, fontSize: 15 }}>
-                        {filterCount ? 'No requests match these filters' : 'No business requests yet'}
+                        {filterCount
+                          ? 'No requests match these filters'
+                          : scope ? 'The search found nothing' : 'No business requests yet'}
                       </div>
                       {filterCount
                         ? <button type="button" className="rfpd-fclear" onClick={clearFilters}>Clear filters</button>
-                        : <div style={{ fontSize: 13 }}>Click Add to search RFP sources by keyword.</div>}
+                        : scope
+                          ? <div style={{ fontSize: 13 }}>
+                              No results on these sites for these keywords (see the run details below).{' '}
+                              <button type="button" className="rfpd-fclear" onClick={showAll}>Show all saved leads</button>
+                            </div>
+                          : <div style={{ fontSize: 13 }}>Click Add to search RFP sources by keyword.</div>}
                     </td></tr>
                   )}
                   {sorted.map((row) => (
-                    // TODO: API — route to the request detail page
-                    <RequestTr key={row.id} row={row} onOpen={onOpenRequest} />
+                    // No detail page yet: a row opens the notice / article it came from.
+                    <RequestTr key={row.id} row={row} onOpen={onOpenRequest || openSource} />
                   ))}
                 </tbody>
               </table>
             </div>
           </div>
-          {!running && runMs > 0 && (
-            <div style={{ fontSize: 12, color: T.muted }}>Last search found results in {fmtSecs(runMs)}.</div>
+          {!running && report && (
+            <div style={{ fontSize: 12, color: T.muted }}>
+              Last search read {report.succeeded} of {report.sources} page{report.sources === 1 ? '' : 's'} and
+              saved {report.rows} row{report.rows === 1 ? '' : 's'}
+              {lastRun.finished_at && lastRun.started_at
+                ? ` in ${fmtSecs(Date.parse(lastRun.finished_at) - Date.parse(lastRun.started_at))}`
+                : ''}.
+              {report.searches?.length > 0 && (
+                <div style={{ marginTop: 2 }}>
+                  {report.searches
+                    .map((s) => `${sourceById[s.channel]?.name || s.channel} “${s.keyword}”: ${s.error ? 'search failed' : `${s.found} found`}`)
+                    .join(' · ')}
+                </div>
+              )}
+              {report.failures?.length > 0 && (
+                <details style={{ marginTop: 4 }}>
+                  <summary style={{ cursor: 'pointer' }}>
+                    {report.failures.length} page{report.failures.length === 1 ? '' : 's'} could not be read
+                  </summary>
+                  <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                    {report.failures.map((f) => (
+                      <li key={`${f.url}|${f.error}`}>
+                        {/^https?:/.test(f.url)
+                          ? <a className="rfpd-clink" href={f.url} target="_blank" rel="noreferrer">{f.url}</a>
+                          : <b>{f.url}</b>} — {f.error}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </div>
           )}
         </div>
       </>
@@ -1658,6 +1318,14 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                                 }`}
                                 onMouseEnter={() => setActiveIdx(idx)}
                                 onClick={() => toggleSource(s.id)}
+                                disabled={!s.searchable}
+                                aria-disabled={!s.searchable}
+                                style={s.searchable ? undefined : { opacity: 0.5, cursor: 'not-allowed' }}
+                                title={
+                                  s.searchable
+                                    ? `Searches ${s.domain} for each keyword`
+                                    : `${s.name} has no keyword search (bot-protected or a single fixed page)`
+                                }
                               >
                                 <span className="rfpd-box">
                                   {on && <Check size={11} strokeWidth={3.2} />}
@@ -1667,8 +1335,8 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                                   <span className="rfpd-opt-dom">{s.domain}</span>
                                 </span>
                                 <span className="rfpd-status">
-                                  <span className={`rfpd-dot${s.connected ? ' is-live' : ''}`} />
-                                  {s.connected ? 'Connected' : 'Setup'}
+                                  <span className={`rfpd-dot${s.searchable ? ' is-live' : ''}`} />
+                                  {s.searchable ? 'Keyword search' : 'No keyword search'}
                                 </span>
                               </button>
                             );
@@ -1679,12 +1347,12 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                   </div>
 
                   <div className="rfpd-panelft">
-                    {ALL_SOURCES.length} sources available
+                    {allSources.length} connection{allSources.length === 1 ? '' : 's'} available
                     <button
                       type="button"
                       className="rfpd-linkbtn"
                       disabled={!selected.length}
-                      onClick={() => setSelected([])}
+                      onClick={() => pick([])}
                     >
                       Clear all
                     </button>
@@ -1696,11 +1364,11 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
             {selected.length > 0 && (
               <div className="rfpd-selected">
                 {selected.map((id) => {
-                  const s = SOURCE_BY_ID[id];
+                  const s = sourceById[id];
                   if (!s) return null;
                   return (
                     <span className="rfpd-schip" key={id}>
-                      <span className={`rfpd-dot${s.connected ? ' is-live' : ''}`} />
+                      <span className={`rfpd-dot${s.searchable ? ' is-live' : ''}`} />
                       {s.name}
                       <button
                         type="button"
@@ -1721,10 +1389,10 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
 
           {/* ── actions ──────────────────────────────────────────────────── */}
           <div className="rfpd-foot">
-            {needsSetup > 0 && (
-              <span className="rfpd-warn">
+            {unsearchable > 0 && (
+              <span className="rfpd-warn" title="These sources are bot-protected or single fixed pages, so they can't be searched by keyword.">
                 <AlertCircle size={14} strokeWidth={2.2} />
-                {needsSetup} source{needsSetup > 1 ? 's need' : ' needs'} setup
+                {unsearchable} source{unsearchable > 1 ? 's have' : ' has'} no keyword search
               </span>
             )}
             <span className="rfpd-spacer" />

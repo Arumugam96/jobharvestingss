@@ -43,6 +43,8 @@ from __future__ import annotations
 import random
 import re
 
+from app.prompts import outreach_templates as templates
+
 # ── Tone steering ────────────────────────────────────────────────────────────
 
 TONES = ("Formal", "Friendly", "Direct")
@@ -421,6 +423,65 @@ Both values must be strings. Escape quotation marks, backslashes, and newlines c
 """
 
 
+# System prompt for every NON-classic template (outreach_templates.py). Same frame and
+# guard rails as EMAIL_SYSTEM_PROMPT; the goal, paragraph structure and example come
+# from the chosen template. Literal braces are doubled for str.format.
+_TEMPLATE_SYSTEM_PROMPT = """
+You write short, natural outreach emails for SightSpectrum, an IT staffing company.
+
+CONTEXT:
+You're writing to a recruiter or hiring manager who posted an IT job. Goal of this email: {purpose}
+
+WHAT THE APPLICATION ADDS (do NOT write these):
+The greeting ("Hi <first name>,") and the sender's introduction ("I'm <sender name> from SightSpectrum.") are added before your text, and the sign-off with the sender's name after it. Your text continues straight after that introduction, so don't greet, introduce yourself or the company again, or name SightSpectrum. Write as "I" for yourself (e.g. "I saw…") and "we" for the company.
+
+WHAT TO WRITE:
+The email BODY only — these short paragraphs, in this order, separated by blank lines (roughly {words} words in total):
+{structure}
+End on the question — no extra closing line such as "Looking forward to connecting". Keep exactly this structure; you may vary the wording lightly from email to email.
+
+A few facts must be right:
+* Mention the role in the opening sentence, using the job title EXACTLY as given in the context (same wording and capitalization).
+* Name the platform only as given in "Job posting source" (e.g. "your Naukri post"). Never assume LinkedIn; if the source is unknown, say "your job posting" and name no platform.
+
+EXAMPLE (fictional role, company and platform — copy the shape and tone, never these values; take the real ones from the request):
+{example}
+
+KEEP IN MIND:
+* Plain, polite, everyday English; natural contractions are fine.
+* Avoid sales hype, exaggerated enthusiasm, urgency, and filler like "I hope this email finds you well".
+* Don't invent facts, candidate details, previous conversations, or past work together.
+* You may offer to share profiles in general terms, but never write a number of candidates, profiles or open roles, and never mention fees, discounts, guarantees, turnaround times or deadlines.
+* Don't add a sign-off, signature, your name, phone number, URL, or email address, and never output bracketed placeholders such as [Name] or [Job Title].
+
+SUBJECT:
+Write a short, relevant subject line connected to the actual job. Keep it natural and specific, without clickbait or promotional wording.
+
+OUTPUT:
+Return ONLY a valid JSON object with exactly these keys:
+{{"subject": "...", "body": "..."}}
+
+Both values must be strings. Escape quotation marks, backslashes, and newlines correctly. Do not include markdown, HTML, code fences, or explanations.
+"""
+
+
+def email_system_prompt(template_id: str = templates.CLASSIC, *, skip_support: bool = False) -> str:
+    """System prompt for the initial email under `template_id`. Classic returns
+    EMAIL_SYSTEM_PROMPT unchanged; every other template fills _TEMPLATE_SYSTEM_PROMPT
+    with its goal, paragraph structure and a rendered example. `skip_support` (the
+    Resdex profile-count line takes the support slot) drops the support paragraph
+    from both the structure and the example."""
+    tpl = templates.get_template(template_id)
+    if tpl.id == templates.CLASSIC:
+        return EMAIL_SYSTEM_PROMPT
+    return _TEMPLATE_SYSTEM_PROMPT.format(
+        purpose=tpl.purpose,
+        words=tpl.words,
+        structure="\n".join(templates.structure_lines(tpl, skip_support=skip_support)),
+        example=templates.example_body(tpl, skip_support=skip_support),
+    )
+
+
 LINKEDIN_SYSTEM_PROMPT = (
     "You are a business-development specialist at Sightspectrum, an IT staffing "
     "firm. You write a short LinkedIn outreach message (a connection/InMail note) "
@@ -778,9 +839,31 @@ PROFILE_COUNT_CONTEXT_LINE = (
 )
 
 
+# PROFILE_COUNT_CONTEXT_LINE for the non-classic templates (their structure has no
+# separate closing line, and the support paragraph is named as such).
+_TEMPLATE_PROFILE_COUNT_LINE = (
+    "A profile paragraph is added automatically right after your opening sentence — it "
+    "states our matching profiles and offers support for their hiring. The structure "
+    "above already leaves out the support paragraph; do not mention counts yourself."
+)
+
+
+def _template_ask(template_id: str, client_type: str) -> str:
+    """The "Ask —" line for a non-classic template: its goal, its audience note, and —
+    for a prospect — the no-existing-relationship guard from _EMAIL_ASK."""
+    tpl = templates.get_template(template_id)
+    parts = [tpl.purpose]
+    if tpl.audience_note:
+        parts.append(tpl.audience_note)
+    if client_type != "active":
+        parts.append("This company is a new prospect; don't imply any existing relationship.")
+    return " ".join(parts)
+
+
 def build_email_prompt(
     client_type: str, tone: str, job: dict, sender_email: str = "",
     candidates_included: bool = False, profile_count_included: bool = False,
+    template_id: str = templates.CLASSIC,
 ) -> str:
     """User prompt for email generation. It supplies only the per-request
     variables — `client_type` picks the audience ask (_EMAIL_ASK: vendor onboarding for
@@ -793,15 +876,24 @@ def build_email_prompt(
     candidate card follows the body); `profile_count_included` adds
     PROFILE_COUNT_CONTEXT_LINE in the same slot instead (the Resdex profile-count line
     follows the body; candidates_included wins if both are set). Both False leaves the
-    prompt text unchanged."""
+    prompt text unchanged.
+
+    `template_id` (outreach_templates) — classic (the default) yields exactly the
+    pre-template prompt; any other template swaps the "Ask —" line for that template's
+    goal/audience note (its structure lives in email_system_prompt(template_id))."""
     # Only the per-audience ask — the broader _AUDIENCE note ("completed onboards recently")
     # made the model invent shared history ("great working with you on …").
     tone_instr = TONE_INSTRUCTIONS.get(tone, TONE_INSTRUCTIONS["Formal"])
-    ask = _EMAIL_ASK.get(client_type, _EMAIL_ASK["new"])
+    classic = templates.get_template(template_id).id == templates.CLASSIC
+    if classic:
+        ask = _EMAIL_ASK.get(client_type, _EMAIL_ASK["new"])
+    else:
+        ask = _template_ask(template_id, client_type)
     if candidates_included:
         candidates = f"{CANDIDATES_CONTEXT_LINE}\n\n"
     elif profile_count_included:
-        candidates = f"{PROFILE_COUNT_CONTEXT_LINE}\n\n"
+        line = PROFILE_COUNT_CONTEXT_LINE if classic else _TEMPLATE_PROFILE_COUNT_LINE
+        candidates = f"{line}\n\n"
     else:
         candidates = ""
     return (
@@ -829,6 +921,7 @@ def build_email_subject(job: dict) -> str:
 def render_email_fallback(
     client_type: str, job: dict, sender_email: str = "", deck_url: str = "",
     contact_block: str = "", candidate_block: str = "", profile_count_line: str = "",
+    template_id: str = templates.CLASSIC,
 ) -> tuple[str, str]:
     """Deterministic fallback used when LLM generation fails — builds the same shape the
     LLM path assembles (greeting + self-intro merged with the posting reference + support
@@ -840,20 +933,30 @@ def render_email_fallback(
     support line's place — it is inserted as the second content paragraph and already
     carries the support offer. `contact_block` (automated sends) is placed above the
     sign-off, mirroring the LLM path; `candidate_block` (Resdex matching profiles) sits
-    between the body and the contact block."""
+    between the body and the contact block.
+
+    A non-classic `template_id` renders that template's paragraphs instead (support
+    paragraph dropped when `profile_count_line` is given); the frame is identical."""
     title = (job.get("job_title") or "").strip()
 
     greeting = build_greeting(job)
     posting = posting_phrase(job, noun="post")
-    reference = (
-        f"I came across {posting} regarding the {title} requirement and wanted to connect."
-        if title
-        else f"I came across {posting} and wanted to connect."
-    )
-    lines = [reference]
-    if not (profile_count_line or "").strip():
-        lines.append(INTRO_OFFER_ACTIVE if client_type == "active" else INTRO_OFFER_NEW)
-    lines += [INTRO_CALL_LINE, INTRO_CTA]
+    has_count = bool((profile_count_line or "").strip())
+    tpl = templates.get_template(template_id)
+    if tpl.id != templates.CLASSIC:
+        lines = tpl.body_paragraphs(
+            templates.template_context(job, posting), skip_support=has_count,
+        )
+    else:
+        reference = (
+            f"I came across {posting} regarding the {title} requirement and wanted to connect."
+            if title
+            else f"I came across {posting} and wanted to connect."
+        )
+        lines = [reference]
+        if not has_count:
+            lines.append(INTRO_OFFER_ACTIVE if client_type == "active" else INTRO_OFFER_NEW)
+        lines += [INTRO_CALL_LINE, INTRO_CTA]
     body = "\n\n".join(lines)
     intro = build_intro(sender_email, job)
     return build_email_subject(job), append_closing(

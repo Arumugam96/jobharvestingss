@@ -118,7 +118,7 @@ async def check_health(
 
         payload = {
             "model": model,
-            "prompt": "Reply with exactly one word: OK",
+            "prompt": "generate a large paragraph explaining how the natural language has been evolved in the today's generation. not less than 1k words",
             "stream": False,
         }
 

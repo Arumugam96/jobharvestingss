@@ -2,7 +2,9 @@
 from the Harvested Jobs table, sent over the existing SMTP transport.
 
 Endpoints (Swagger-visible, session-authenticated like the other public routers):
-  POST /outreach/generate-email      draft a recruiter email (tone + audience aware)
+  POST /outreach/generate-email      draft a recruiter email (tone + audience + template aware)
+  GET  /outreach/templates           initial-email templates (id + label) for the composer
+  GET  /outreach/template-stats      per-template sent / open / reply rates
   POST /outreach/generate-followup   draft a follow-up email from the prior outreach
   POST /outreach/generate-linkedin   draft a LinkedIn outreach message
   POST /outreach/send-email          send a (possibly edited) email; dedup-guarded, logged
@@ -40,7 +42,12 @@ from app.models.harvest_run import LlmCallType
 from app.models.outreach import EmailOutreachORM
 from app.services.active_clients import classify_client
 from app.services.email_service import EmailSender, render_outreach_email_html
-from app.services.harvest_run_service import HarvestRunService, insert_llm_call, scraped_job_view
+from app.services.harvest_run_service import (
+    HarvestRunService,
+    insert_llm_call,
+    open_roles_key,
+    scraped_job_view,
+)
 from app.services.job_assignment_service import assignment_view, ensure_job_access
 from app.services.llm_service import LLMService
 from app.services.outreach_service import OutreachService
@@ -58,6 +65,7 @@ from app.services.outreach_log_service import (
     record_brevo_events,
     record_delivery_events,
     sent_status_for_jobs,
+    template_stats,
     thread_messages,
 )
 from app.services.outreach_reply_service import (
@@ -81,6 +89,7 @@ from app.services.suppression_service import (
     is_suppressed,
     verify_unsubscribe_token,
 )
+from app.prompts import outreach_templates
 from app.prompts.outreach_prompts import TONES
 
 logger = structlog.get_logger(__name__)
@@ -95,6 +104,10 @@ class GenerateEmailRequest(BaseModel):
     job_id: str = Field(..., description="Scraped job id (the row's id).")
     mode: str = Field(default="Formal", description="Tone: Formal | Friendly | Direct.")
     regenerate: bool = Field(default=False, description="Ask for a distinctly different variation.")
+    template: str = Field(
+        default="",
+        description="Initial-email template id (GET /outreach/templates); empty = pick automatically.",
+    )
 
 
 class GenerateLinkedinRequest(BaseModel):
@@ -111,6 +124,9 @@ class SendEmailRequest(BaseModel):
     tone: str = Field(default="", description="Tone the body was generated with.")
     client_type: str = Field(default="", description="active | new | unknown (recomputed if job_id given).")
     fallback_used: bool = Field(default=False, description="True if the body came from the static template.")
+    template_id: str = Field(
+        default="", description="Template the draft was generated from (generate-email's template_id).",
+    )
     parent_outreach_id: str | None = Field(
         default=None, description="Set when this send is a follow-up to an earlier outreach row."
     )
@@ -162,16 +178,28 @@ async def generate_email(
     llm_service: LLMService = Depends(get_llm_service),
 ) -> dict:
     """Draft a recruiter outreach email for a job. Audience (active/new/unknown)
-    is derived from the company; tone is the requested mode. Records the LLM call
+    is derived from the company; tone is the requested mode. The body template is
+    `body.template` when it names a known template, else picked automatically
+    (outreach_templates.select_template — existing client, company with several open
+    roles, TA/vendor contact, or a rotation of generic templates). Records the LLM call
     in `llm_calls` (call_type=email_generation)."""
     view = await _load_job_view(db, body.job_id, current_user)
     tone = body.mode if body.mode in TONES else "Formal"
     client_type = classify_client(view.get("company") or "")
     deck_url = get_settings().outreach_deck_url
 
+    requested = (body.template or "").strip()
+    if requested in outreach_templates.TEMPLATES:
+        template_id = requested
+    else:
+        open_roles = (await HarvestRunService(db).open_roles_by_company(
+            [view.get("company") or ""], days=outreach_templates.MULTI_ROLE_LOOKBACK_DAYS,
+        )).get(open_roles_key(view.get("company")), 0)
+        template_id = outreach_templates.select_template(view, client_type, open_roles=open_roles)
+
     draft = await OutreachService(llm_service).generate_email(
         view, client_type, tone, regenerate=body.regenerate,
-        sender_email=current_user.email, deck_url=deck_url,
+        sender_email=current_user.email, deck_url=deck_url, template_id=template_id,
     )
 
     await insert_llm_call(
@@ -197,6 +225,7 @@ async def generate_email(
         "client_type": client_type,
         "tone": tone,
         "fallback_used": draft.fallback_used,
+        "template_id": draft.template_id,
         "deck_url": deck_url,
         # Sent to the composer so its Preview can render the job title as the same
         # bold blue new-tab link the delivered email gets (see _outreach_body_to_html).
@@ -340,6 +369,12 @@ async def send_email(
         error_message=None,
         sent_by=current_user.email,
         sent_at=sent_at,
+        # Only initial emails are attributed to a template (follow-ups have their own copy).
+        template_id=(
+            body.template_id
+            if outreach_kind == "initial" and body.template_id in outreach_templates.TEMPLATES
+            else None
+        ),
     )
 
     # Duplicate-send guard (initial only): if this job/recruiter was already emailed
@@ -641,6 +676,42 @@ async def outreach_stats(
     # Tab badges for the Replies / Auto-replies views (reply rows, not sends).
     stats["views"] = await reply_view_counts(db, **filters)
     return stats
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# GET /outreach/templates + /outreach/template-stats
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/templates", status_code=status.HTTP_200_OK)
+async def list_templates(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> dict:
+    """Initial-email templates the composer can request via generate-email's `template`."""
+    return {
+        "templates": [
+            {"id": t.id, "label": t.label} for t in outreach_templates.TEMPLATES.values()
+        ],
+    }
+
+
+@router.get("/template-stats", status_code=status.HTTP_200_OK)
+async def outreach_template_stats(
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
+    tz_offset_min: int = Query(default=0, description="Caller's JS Date.getTimezoneOffset() (UTC minus local, minutes)."),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> dict:
+    """Sent / opened / replied counts and rates per initial-email template, so the
+    templates can be compared (classic is the control group). Only sends made after
+    template tracking began carry a template_id."""
+    rows = await template_stats(
+        db, date_from=date_from or None, date_to=date_to or None, tz_offset_min=tz_offset_min,
+    )
+    labels = {t.id: t.label for t in outreach_templates.TEMPLATES.values()}
+    for r in rows:
+        r["label"] = labels.get(r["template_id"], r["template_id"])
+    return {"templates": rows}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

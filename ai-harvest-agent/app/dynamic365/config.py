@@ -21,10 +21,7 @@ class Settings(BaseSettings):
         env_prefix="D365_", env_file=SERVICE_ROOT / ".env", env_file_encoding="utf-8", extra="ignore"
     )
 
-    # Off by default: rule-based extraction + template emails (what the demo was validated
-    # with). On: extraction is refined and emails are written by the app's configured LLM
-    # (EXTRACTION_LLM_MODEL — a small local model by default), so page input is capped.
-    llm_enabled: bool = False
+    llm_enabled: bool = True
     llm_max_input_chars: int = 20_000
     sources_file: Path = PACKAGE_DIR / "sources.yaml"
     downloads_dir: Path = DATA_DIR / "downloads"
@@ -35,6 +32,12 @@ class Settings(BaseSettings):
     source_timeout_s: int = 300
     # Days ahead of a contract end/renewal date that we treat as "in window"
     renewal_window_days: int = 365
+    # Keyword search (RFP Discovery "Run search"): at most this many results are read per
+    # keyword per site, and tender searches only look at notices published this recently.
+    search_max_results: int = 10
+    search_published_days: int = 365
+    # Page load / results wait for the browser-driven searches (Find a Tender, forum).
+    search_timeout_ms: int = 45_000
 
 
 @lru_cache

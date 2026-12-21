@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { X, RefreshCw, Copy, Check, Send, Sparkles, Link, Loader2, AlertCircle, CornerUpRight } from "lucide-react";
-import { generateOutreachEmail, generateFollowupEmail, sendOutreachEmail, getOutreachHistory, checkSuppressed, ApiError } from "../api";
+import { generateOutreachEmail, generateFollowupEmail, sendOutreachEmail, getOutreachHistory, checkSuppressed, listOutreachTemplates, ApiError } from "../api";
 import OutreachBodyField from "./OutreachBodyField";
 import OutreachThread from "./OutreachThread";
 import { GLASS_MODAL, GLASS_BTN, GLASS_INPUT, GLASS_INPUT_FOCUS } from "../theme";
@@ -101,6 +101,11 @@ export default function EmailComposeModal({
   const [toEmail, setToEmail] = useState(job.email || "");
   const [clientType, setClientType] = useState("");
   const [fallbackUsed, setFallbackUsed] = useState(false);
+  // Initial-email template the current draft was written from (picked by the backend
+  // on the first draft, then kept across tone changes / regenerates unless the user
+  // picks another). Sent back on send so reply rates can be compared per template.
+  const [templateId, setTemplateId] = useState("");
+  const [templates, setTemplates] = useState([]);
   const [deckUrl, setDeckUrl] = useState("");
   // The prior outreach this follow-up threads onto (may be resolved server-side
   // when the caller didn't pass an explicit parent).
@@ -185,8 +190,9 @@ export default function EmailComposeModal({
    * successful draft and only for fields the user hasn't edited.
    * @param {string} nextTone "Formal" | "Friendly" | "Direct" (sent as `mode`).
    * @param {boolean} regenerate Ask the backend for a fresh draft.
+   * @param {string} [template] Initial-email template id; "" lets the backend pick.
    */
-  const generate = useCallback(async (nextTone, regenerate) => {
+  const generate = useCallback(async (nextTone, regenerate, template = "") => {
     setGenerating(true);
     setError("");
     try {
@@ -194,11 +200,12 @@ export default function EmailComposeModal({
       // context) so it reads as a second-touch nudge, not a fresh introduction.
       const res = followup
         ? await generateFollowupEmail({ job_id: job.id, parent_outreach_id: parentOutreachId, mode: nextTone, regenerate })
-        : await generateOutreachEmail({ job_id: job.id, mode: nextTone, regenerate });
+        : await generateOutreachEmail({ job_id: job.id, mode: nextTone, regenerate, template });
       setSubject(res.subject || "");
       setBody(res.body || "");
       setClientType(res.client_type || "");
       setFallbackUsed(!!res.fallback_used);
+      setTemplateId(res.template_id || "");
       setDeckUrl(res.deck_url || "");
       setJobTitle(res.job_title || "");
       setJobUrl(res.job_url || "");
@@ -249,6 +256,16 @@ export default function EmailComposeModal({
     generate("Formal", false);
   };
 
+  // Template choices for the initial-email picker (follow-ups have their own copy).
+  useEffect(() => {
+    if (followup) return undefined;
+    let cancelled = false;
+    listOutreachTemplates()
+      .then((res) => { if (!cancelled) setTemplates(res.templates || []); })
+      .catch(() => { /* non-fatal — the backend still auto-picks a template */ });
+    return () => { cancelled = true; };
+  }, [followup]);
+
   // Escape closes the modal.
   useEffect(() => {
     /** Closes the modal on Escape. */
@@ -261,7 +278,13 @@ export default function EmailComposeModal({
   const pickTone = (t) => {
     if (t === tone || generating) return;
     setTone(t);
-    generate(t, false);
+    generate(t, false, templateId);
+  };
+
+  /** Redrafts with the chosen template; ignored for the current one or mid-generation. */
+  const pickTemplate = (id) => {
+    if (id === templateId || generating) return;
+    generate(tone, false, id);
   };
 
   /** Copies subject + body to the clipboard and flashes the "copied" state for 1.6s. */
@@ -292,6 +315,7 @@ export default function EmailComposeModal({
         tone,
         client_type: clientType,
         fallback_used: fallbackUsed,
+        template_id: followup ? "" : templateId,
         parent_outreach_id: followup ? (resolvedParentId || parentOutreachId) : null,
         force,
       });
@@ -405,6 +429,19 @@ export default function EmailComposeModal({
             </div>
           </div>
 
+          {!followup && templates.length > 0 && (
+            <div className="ecm-field">
+              <span className="ecm-label">Template</span>
+              <select className="ecm-input ecm-select" value={templateId}
+                onChange={(e) => pickTemplate(e.target.value)} disabled={generating} aria-label="Email template">
+                {!templateId && <option value="">Picking automatically…</option>}
+                {templates.map((t) => (
+                  <option key={t.id} value={t.id}>{t.label}</option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <div className="ecm-field">
             <span className="ecm-label">Subject</span>
             <input className="ecm-input" value={subject} onChange={(e) => setSubject(e.target.value)}
@@ -461,7 +498,7 @@ export default function EmailComposeModal({
           ) : (
             <>
               <div className="ecm-foot-left">
-                <button className="ecm-btn ecm-btn-ghost" onClick={() => generate(tone, true)} disabled={generating || sending || suppressed}>
+                <button className="ecm-btn ecm-btn-ghost" onClick={() => generate(tone, true, templateId)} disabled={generating || sending || suppressed}>
                   <RefreshCw size={14} className={generating ? "ecm-spin" : undefined} /> Regenerate
                 </button>
                 <button className="ecm-btn ecm-btn-ghost" onClick={copyAll} disabled={generating || !body} title={copied ? "Copied" : "Copy"}>

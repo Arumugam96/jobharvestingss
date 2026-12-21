@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 import structlog
 
-from app.prompts import outreach_prompts
+from app.prompts import outreach_prompts, outreach_templates
 from app.services.llm_service import LLMService
 
 logger = structlog.get_logger(__name__)
@@ -43,6 +43,9 @@ class EmailDraft:
     body: str
     fallback_used: bool
     meta: GenMeta
+    # Initial-email template the body was written from (outreach_templates);
+    # follow-ups leave it empty.
+    template_id: str = ""
 
 
 @dataclass
@@ -97,6 +100,7 @@ class OutreachService:
         self, job: dict, client_type: str, tone: str, regenerate: bool = False,
         sender_email: str = "", deck_url: str = "", contact_block: str = "",
         candidate_block: str = "", profile_count_line: str = "",
+        template_id: str = outreach_templates.CLASSIC,
     ) -> EmailDraft:
         """`sender_email` is the address the recipient is invited to reply to
         (the logged-in user). It's appended — as a reach-out line above the
@@ -115,22 +119,34 @@ class OutreachService:
         "we have N matching profiles" note (resdex_match_service.
         format_profile_count_line); it is inserted as the second content paragraph
         (after the intro + job reference) so the count reads as part of the pitch. If
-        both are given, `candidate_block` wins and `profile_count_line` is ignored."""
+        both are given, `candidate_block` wins and `profile_count_line` is ignored.
+        `template_id` (outreach_templates — pick it with select_template) chooses the
+        body's structure for both the LLM prompt and the fallback; the default classic
+        is the original note. Candidate cards always use classic (its copy introduces
+        the attached profiles). The id actually used is returned on the draft."""
+        tpl_id = outreach_templates.get_template(template_id).id
         if candidate_block.strip():
             profile_count_line = ""  # candidate_block wins — never both in one email
+            tpl_id = outreach_templates.CLASSIC
             prompt = outreach_prompts.build_email_prompt(
                 client_type, tone, job, sender_email, candidates_included=True,
             )
         elif profile_count_line.strip():
             prompt = outreach_prompts.build_email_prompt(
                 client_type, tone, job, sender_email, profile_count_included=True,
+                template_id=tpl_id,
             )
         else:
-            prompt = outreach_prompts.build_email_prompt(client_type, tone, job, sender_email)
+            prompt = outreach_prompts.build_email_prompt(
+                client_type, tone, job, sender_email, template_id=tpl_id,
+            )
         if regenerate:
             prompt += "\n\nProduce a distinctly different variation from any previous version."
 
-        text, meta = await self._complete(prompt, outreach_prompts.EMAIL_SYSTEM_PROMPT, json_mode=True)
+        system = outreach_prompts.email_system_prompt(
+            tpl_id, skip_support=bool(profile_count_line.strip()),
+        )
+        text, meta = await self._complete(prompt, system, json_mode=True)
         if meta.success and text:
             parsed = self._parse_email_json(text)
             if parsed:
@@ -143,15 +159,20 @@ class OutreachService:
                     pitch, sender_email, deck_url, contact_block, intro=intro, greeting=greeting,
                     candidate_block=candidate_block, profile_count_line=profile_count_line,
                 )
-                return EmailDraft(subject=subject, body=body, fallback_used=False, meta=meta)
+                return EmailDraft(
+                    subject=subject, body=body, fallback_used=False, meta=meta, template_id=tpl_id,
+                )
             meta.success = False
             meta.error_message = meta.error_message or "unparseable LLM JSON"
 
         subject, body = outreach_prompts.render_email_fallback(
             client_type, job, sender_email, deck_url, contact_block,
             candidate_block=candidate_block, profile_count_line=profile_count_line,
+            template_id=tpl_id,
         )
-        return EmailDraft(subject=subject, body=body, fallback_used=True, meta=meta)
+        return EmailDraft(
+            subject=subject, body=body, fallback_used=True, meta=meta, template_id=tpl_id,
+        )
 
     async def generate_followup_email(
         self, job: dict, client_type: str, tone: str,

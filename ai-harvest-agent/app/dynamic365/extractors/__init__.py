@@ -11,9 +11,11 @@ class SourceType:
 
 
 def registry() -> dict[str, SourceType]:
-    from app.dynamic365.extractors import forum, market, uk_tender
+    from app.dynamic365.extractors import forum, market, news_et, uk_tender
 
     return {
+        # Fetches its own listing over plain HTTP (browser only as a fallback).
+        "et_news": SourceType(news_et.extract_et_topic, prefetch=False),
         "uk_tender_fts": SourceType(uk_tender.extract_find_tender),
         "uk_tender_cf": SourceType(uk_tender.extract_contracts_finder),
         "uk_tender_attachment": SourceType(uk_tender.extract_attachment, prefetch=False),

@@ -33,6 +33,9 @@ class SourceSpec:
     notes: str | None = None
     # Hand-entered facts for sources that cannot be crawled (e.g. bot-protected sites)
     manual: dict[str, Any] = field(default_factory=dict)
+    # Set when the page came from a keyword search (search.py), not from sources.yaml.
+    # Listing extractors (Economic Times) use it to keep only results about the keyword.
+    search_keyword: str | None = None
 
 
 @dataclass

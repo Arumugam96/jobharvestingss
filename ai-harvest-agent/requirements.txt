@@ -25,6 +25,17 @@ json-repair>=0.30.0
 # ── Browser Automation ──────────────────────────────────────────────────────────
 playwright==1.49.0
 
+# ── Dynamics 365 lead radar (app/dynamic365, RFP Discovery page) ───────────────
+# Crawl4AI drives the same Chromium build as playwright 1.49 through patchright (a
+# patched Playwright that hides automation fingerprints). Keep patchright on the
+# 1.49 line: newer releases ship a different Chromium than the image installs.
+# See app/dynamic365/crawler.py (Patchright149Adapter).
+crawl4ai==0.9.5
+patchright==1.49.1
+pdfplumber>=0.11        # Contracts Finder PDF attachments
+sqlmodel>=0.0.22        # app/dynamic365/models.py (d365_* tables)
+PyYAML>=6.0             # app/dynamic365/sources.yaml
+
 # ── Scheduler ───────────────────────────────────────────────────────────────────
 apscheduler==3.10.4
 

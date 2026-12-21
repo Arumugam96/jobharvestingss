@@ -72,6 +72,8 @@ from app.routes.recruiter_finder_routes import router as recruiter_finder_router
 from app.routes.demand_routes import router as demand_router
 from app.routes.lead_intelligence_routes import router as lead_intelligence_router
 from app.routes.outreach_routes import router as outreach_router, webhook_router as outreach_webhook_router
+from app.dynamic365.db import create_tables as create_d365_tables
+from app.dynamic365.routes import router as dynamic365_router
 from app.services.job_tracker import JobTracker
 from app.services.playwright_service import PlaywrightService
 from app.services.scheduler_service import SchedulerService
@@ -347,6 +349,9 @@ def _ensure_email_outreach_columns(sync_conn) -> None:
         # Normalized source posting URL — cross-run posting-dedup backstop.
         # Alembic 0013. Indexed below (for the posting_already_emailed lookup).
         ("job_url",             "ALTER TABLE email_outreach ADD COLUMN job_url VARCHAR(500)"),
+        # Initial-email template id (outreach_templates) — per-template reply stats.
+        # Alembic 0048. Indexed below.
+        ("template_id",         "ALTER TABLE email_outreach ADD COLUMN template_id VARCHAR(40)"),
     ]
     for name, ddl in pending:
         if name not in existing_cols:
@@ -361,6 +366,10 @@ def _ensure_email_outreach_columns(sync_conn) -> None:
     # (auto_outreach_service / outreach_log_service.recipient_emailed_since). Alembic 0020.
     sync_conn.execute(sa_text(
         "CREATE INDEX IF NOT EXISTS ix_email_outreach_to_email_lower ON email_outreach (lower(to_email))"
+    ))
+    # Per-template reply-rate stats (GET /outreach/template-stats). Alembic 0048.
+    sync_conn.execute(sa_text(
+        "CREATE INDEX IF NOT EXISTS ix_email_outreach_template_id ON email_outreach (template_id)"
     ))
 
 
@@ -867,6 +876,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     engine = get_engine(settings)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # Dynamics 365 lead radar tables (d365_tenders / d365_signals / d365_crawl_log)
+        # live on their own SQLModel metadata, not Base — create them separately.
+        # Idempotent, mirrored by alembic 0047.
+        await conn.run_sync(create_d365_tables)
         # create_all only creates missing tables — it never alters an
         # existing one, so columns added to the pre-existing scraped_jobs table
         # (recruiter_id, passed_filter, filter_reason) each need a one-time,
@@ -1191,6 +1204,7 @@ def create_app() -> FastAPI:
     app.include_router(demand_router, dependencies=protected)                 # /demand/* (Demand Search: upload → Resdex candidates)
     app.include_router(lead_intelligence_router, dependencies=protected)      # POST /run-lead-intelligence, GET /lead-intelligence, /download/lead-intelligence/*
     app.include_router(outreach_router, dependencies=protected)               # POST /outreach/generate-email, /generate-linkedin, /send-email
+    app.include_router(dynamic365_router, dependencies=protected)             # /dynamic365/* (RFP Discovery: connections, runs, requests, outreach drafts)
     # Mailjet delivery-event webhook — unauthenticated (Mailjet has no login
     # cookie); guarded by a shared token in the URL query instead.
     app.include_router(outreach_webhook_router)                               # POST /outreach/mailjet-events

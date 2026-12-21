@@ -31,7 +31,7 @@ class Tender(SQLModel, table=True):
     uid: str = Field(index=True, unique=True)
     source_url: str
     source_type: str  # matches the `type` in sources.yaml
-    campaign: str = Field(index=True)  # uk_renewal | uae_einvoicing | intent
+    campaign: str = Field(index=True)  # uk_renewal | uae_einvoicing | intent | market_insights
     country: str = "UK"
 
     title: str
@@ -63,6 +63,9 @@ class Tender(SQLModel, table=True):
     renewal_date: date | None = Field(default=None, index=True)
 
     extraction_method: str = "rules"  # ocds_api | cf_api | rules | manual, with "+llm" when the LLM refined it
+    # Keywords whose site search found this row (accumulated by db.upsert across runs);
+    # empty for rows that only came from the configured sources.yaml pages.
+    search_keywords: list[str] = Field(default_factory=list, sa_column=Column(JSON))
     raw: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
     fetched_at: datetime = Field(default_factory=_now, sa_column=_tz_column())
 
@@ -95,6 +98,7 @@ class Signal(SQLModel, table=True):
     deadlines: list[dict[str, Any]] = Field(default_factory=list, sa_column=Column(JSON))
 
     extraction_method: str = "rules"
+    search_keywords: list[str] = Field(default_factory=list, sa_column=Column(JSON))  # see Tender
     raw: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
     fetched_at: datetime = Field(default_factory=_now, sa_column=_tz_column())
 

@@ -1,5 +1,5 @@
-# Each source: url, type (see app/extractors/__init__.py), campaign, optional country/label/notes.
-# campaign: uk_renewal | uae_einvoicing | intent
+# Each source: url, type (see app/dynamic365/extractors/__init__.py), campaign, optional country/label/notes.
+# campaign: uk_renewal | uae_einvoicing | intent | market_insights
 # `manual` holds hand-entered facts for sources that cannot be crawled automatically.
 
 sources:
@@ -96,3 +96,18 @@ sources:
     type: forum_post
     campaign: intent
     label: GP to Business Central migration question
+
+  # ---------------- Market insights (news) ----------------
+  # Economic Times topic pages: each relevant article (Dynamics / ERP / CRM, last 2 years)
+  # becomes one news signal. Add any https://economictimes.indiatimes.com/topic/<slug> page.
+  - url: https://economictimes.indiatimes.com/topic/microsoft-dynamics-365
+    type: et_news
+    campaign: market_insights
+    country: IN
+    label: Economic Times - Microsoft Dynamics 365 news
+
+  - url: https://economictimes.indiatimes.com/topic/erp-implementation
+    type: et_news
+    campaign: market_insights
+    country: IN
+    label: Economic Times - ERP implementation news

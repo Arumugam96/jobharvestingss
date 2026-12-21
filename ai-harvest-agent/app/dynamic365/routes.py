@@ -128,7 +128,7 @@ async def sources(session: AsyncSession = Depends(get_session)) -> list[dict[str
 
 @router.post("/ingest", summary="Crawl and extract synchronously (1-2 min for every source)")
 async def run_ingest(
-    campaign: str | None = Query(None, description="uk_renewal | uae_einvoicing | intent"),
+    campaign: str | None = Query(None, description="uk_renewal | uae_einvoicing | intent | market_insights"),
     source_type: str | None = Query(None, alias="type"),
     url: str | None = None,
     fresh: bool = Query(False, description="Bypass the Crawl4AI cache"),

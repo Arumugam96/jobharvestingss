@@ -50,10 +50,13 @@ from app.models.harvest_run import ScrapedJobORM
 from app.services.active_clients import classify_client
 from app.services.email_service import AUTOMATION_CONTACT_BLOCK, EmailSender, render_outreach_email_html
 from app.services import outreach_phone_service
+from app.prompts import outreach_templates
 from app.services.harvest_run_service import (
+    HarvestRunService,
     contact_origin,
     db_read,
     db_write,
+    open_roles_key,
     scraped_job_view,
 )
 from app.services.llm_service import LLMService
@@ -430,6 +433,14 @@ async def run_auto_outreach_after_harvest(
                 )
             })
 
+        # Distinct recent roles per company — the "several openings" signal for the
+        # template pick (outreach_templates.select_template). One read for every target;
+        # a DB failure just means no multi_role picks.
+        companies = sorted({t["company"] for t in targets if t["company"]})
+        open_roles = await db_read(lambda db: HarvestRunService(db).open_roles_by_company(
+            companies, days=outreach_templates.MULTI_ROLE_LOOKBACK_DAYS,
+        )) or {}
+
         # Unattended send identity: shared From (resolved inside EmailSender), the
         # configured reply-to (or SMTP_FROM_EMAIL) as Reply-To and recorded sent_by.
         # OUTREACH_AUTO_REPLY_TO may hold several comma-separated addresses; when it
@@ -523,6 +534,11 @@ async def run_auto_outreach_after_harvest(
                     )
                     if candidate_block:
                         gen_kwargs["profile_count_line"] = candidate_block
+                gen_kwargs["template_id"] = outreach_templates.select_template(
+                    target["view"], client_type,
+                    open_roles=open_roles.get(open_roles_key(target["company"]), 0),
+                    candidates_included=bool(gen_kwargs.get("candidate_block")),
+                )
                 draft = await outreach.generate_email(
                     target["view"], client_type, _AUTO_TONE, **gen_kwargs,
                 )
@@ -546,6 +562,7 @@ async def run_auto_outreach_after_harvest(
                         candidate_block=candidate_block, candidate_html=candidate_html,
                     ),
                     fallback_used=draft.fallback_used,
+                    template_id=draft.template_id,
                     status=PENDING_STATUS,
                     error_message=None,
                     sent_by=sent_by,

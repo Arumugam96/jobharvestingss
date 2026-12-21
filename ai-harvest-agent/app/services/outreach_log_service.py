@@ -17,7 +17,8 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import case, func, or_, select, text
+from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -52,6 +53,7 @@ def outreach_to_dict(row: EmailOutreachORM, contact_name: str | None = None) -> 
         "company": row.company,
         "client_type": row.client_type,
         "tone": row.tone,
+        "template_id": row.template_id,
         "contact_name": contact_name,
         "to_email": row.to_email,
         # `from_email` is the salesperson address used as Reply-To; the visible From
@@ -548,6 +550,63 @@ async def recent_outreach(
     return rows, total
 
 
+async def template_stats(
+    db: AsyncSession,
+    *,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    tz_offset_min: int = 0,
+) -> list[dict[str, Any]]:
+    """Per-template engagement for INITIAL emails that went out (status 'sent' and a
+    template_id), tenant-scoped and optionally date-filtered like the Mail-logs list.
+
+    A send counts as replied when it — or a direct follow-up of it — has a human reply
+    (replied_at; auto-replies never stamp it), so a template gets credit for replies
+    that arrive after the first nudge. Rates are fractions of `sent` (0 when none).
+    Rows are ordered by sent volume, largest first."""
+    followup = aliased(EmailOutreachORM)
+    thread_replied = or_(
+        EmailOutreachORM.replied_at.isnot(None),
+        select(followup.id).where(
+            followup.parent_outreach_id == EmailOutreachORM.id,
+            followup.replied_at.isnot(None),
+        ).exists(),
+    )
+    base = _apply_list_filters(
+        select(EmailOutreachORM), date_from=date_from, date_to=date_to,
+        tz_offset_min=tz_offset_min,
+    ).where(
+        EmailOutreachORM.status == "sent",
+        EmailOutreachORM.outreach_kind == "initial",
+        EmailOutreachORM.template_id.isnot(None),
+    ).subquery()
+    # Re-select from the filtered subquery so the aggregate sees exactly the filtered rows.
+    sq = aliased(EmailOutreachORM, base)
+    replied_ids = select(EmailOutreachORM.id).where(thread_replied)
+    stmt = (
+        select(
+            sq.template_id,
+            func.count(),
+            func.count(sq.opened_at),
+            func.sum(case((sq.id.in_(replied_ids), 1), else_=0)),
+        )
+        .group_by(sq.template_id)
+        .order_by(func.count().desc())
+    )
+    out: list[dict[str, Any]] = []
+    for template_id, sent, opened, replied in (await db.execute(stmt)).all():
+        sent, opened, replied = int(sent), int(opened or 0), int(replied or 0)
+        out.append({
+            "template_id": template_id,
+            "sent": sent,
+            "opened": opened,
+            "replied": replied,
+            "open_rate": round(opened / sent, 4) if sent else 0.0,
+            "reply_rate": round(replied / sent, 4) if sent else 0.0,
+        })
+    return out
+
+
 async def outreach_list_stats(
     db: AsyncSession,
     *,
@@ -902,6 +961,7 @@ def build_email_outreach_row(
     sent_at: datetime | None = None,
     body_html: str | None = None,
     job_url: str | None = None,
+    template_id: str | None = None,
 ) -> EmailOutreachORM:
     """Construct an EmailOutreachORM send-log row for an EMAIL outreach send — the
     single source of truth for the row shape shared by the manual send route
@@ -929,6 +989,8 @@ def build_email_outreach_row(
         company=company,
         client_type=client_type,
         tone=tone or "",
+        # Initial-email template (outreach_templates); "" collapses to NULL.
+        template_id=(template_id or "").strip() or None,
         to_email=to_email,
         from_email=from_email,
         subject=subject,

@@ -6,8 +6,12 @@ injects playwright-stealth scripts). patchright is pinned to the same 1.49 line 
 app's Playwright, so both drive the one Chromium build already installed in the image.
 The browser lives only for the duration of an ingest run.
 """
+import os
 from dataclasses import dataclass, field
 from typing import Any
+
+# crawl4ai prints a hosted-service advert on import unless this is set.
+os.environ.setdefault("CRAWL4AI_NO_CLOUD_NOTICE", "1")
 
 from crawl4ai import AsyncWebCrawler, BrowserConfig, CacheMode, CrawlerRunConfig, UndetectedAdapter
 from crawl4ai.async_crawler_strategy import AsyncPlaywrightCrawlerStrategy

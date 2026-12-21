@@ -44,6 +44,11 @@ class EmailOutreachORM(Base):
     client_type: Mapped[str] = mapped_column(String(20), nullable=False, default="unknown")
     # Generation tone the body was produced with: "Formal" | "Friendly" | "Direct".
     tone: Mapped[str] = mapped_column(String(20), nullable=False, default="")
+    # Initial-email template the body was written from (app/prompts/outreach_templates.py:
+    # "classic" | "profile_offer" | "talent_market" | …). Drives the per-template reply-rate
+    # stats (GET /outreach/template-stats). NULL on follow-ups, LinkedIn rows and sends
+    # made before this column.
+    template_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
     to_email: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     from_email: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     subject: Mapped[str] = mapped_column(Text, nullable=False, default="")

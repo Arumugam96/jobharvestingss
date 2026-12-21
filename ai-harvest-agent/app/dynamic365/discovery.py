@@ -1,10 +1,12 @@
 """Adapters for the RFP Discovery page (harvest-agent/src/pages/RFPDiscovery.jsx).
 
-- Connections: the source types in sources.yaml, grouped into the channels the user picks.
-- Runs: a search runs `pipeline.ingest` in the background so the browser can poll progress.
-  Only one run at a time (one headless Crawl4AI browser per run).
-- Requests: tenders + signals flattened into the row shape the page's table renders, each
-  tagged with the first search keyword it matches.
+- Connections: the channels the user picks, grouped; `searchable` marks the ones with a
+  keyword search (search.py).
+- Runs: "Run search" searches each selected channel's site for each keyword and reads the
+  results (`pipeline.ingest(keywords=..., channels=...)`) in the background so the browser
+  can poll progress. Only one run at a time (one headless browser per run).
+- Requests: tenders + signals flattened into the row shape the page's table renders. With
+  keywords, only rows a search for one of them found (`search_keywords`), never a text match.
 """
 import asyncio
 import logging
@@ -21,6 +23,7 @@ from app.dynamic365.extractors.base import SourceSpec
 from app.dynamic365.models import CrawlLog, Signal, Tender
 from app.dynamic365.pipeline import ingest, load_sources
 from app.dynamic365.scoring import score_signal, score_tender
+from app.dynamic365.search import searchable
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +56,10 @@ CHANNELS: dict[str, dict[str, Any]] = {
         "name": "Dynamics Community forum", "domain": "community.dynamics.com",
         "group": "Intent signals", "types": {"forum_post"},
     },
+    "economic-times": {
+        "name": "The Economic Times", "domain": "economictimes.indiatimes.com",
+        "group": "Market insights", "types": {"et_news"},
+    },
 }
 _CHANNEL_BY_TYPE = {t: cid for cid, ch in CHANNELS.items() for t in ch["types"]}
 
@@ -73,7 +80,7 @@ async def connections() -> list[dict[str, Any]]:
     groups: dict[str, list[dict[str, Any]]] = {}
     for cid, ch in CHANNELS.items():
         mine = [s for s in specs if s.type in ch["types"]]
-        if not mine:
+        if not mine and not searchable(cid):
             continue
         runs = [last[s.url] for s in mine if s.url in last]
         groups.setdefault(ch["group"], []).append({
@@ -81,6 +88,9 @@ async def connections() -> list[dict[str, Any]]:
             "name": ch["name"],
             "domain": ch["domain"],
             "connected": True,
+            # False: no site search (bot-protected listing, single fixed pages) — only the
+            # configured pages are read, so the page can't be used in a keyword search.
+            "searchable": searchable(cid),
             "sources": len(mine),
             "labels": [s.label or s.url for s in mine],
             "last_run": max((r.ran_at for r in runs), default=None),
@@ -147,16 +157,28 @@ def active_run() -> Run | None:
 
 
 def start_run(keywords: list[str], channel_ids: list[str], fresh: bool = True) -> Run:
-    """Start a background ingest for the selected channels. Raises RunBusy / ValueError."""
+    """Start a background run for the selected channels. With keywords, each channel's site
+    is searched for each keyword (only searchable channels are allowed); without, the
+    channels' configured sources.yaml pages are re-read. Raises RunBusy / ValueError."""
     types = types_for(channel_ids)  # validate first: a bad request is a 422 even while busy
+    keywords = [k.strip() for k in keywords if k.strip()]
+    if keywords:
+        unsearchable = [CHANNELS[c]["name"] for c in channel_ids if not searchable(c)]
+        if unsearchable:
+            raise ValueError(f"no keyword search for: {', '.join(unsearchable)}")
     active = active_run()
     if active:
         raise RunBusy(active)
-    planned = [s for s in load_sources() if s.type in types]
-    run = Run(id=uuid.uuid4().hex[:12], keywords=keywords, sources=channel_ids, fresh=fresh, total=len(planned))
+    # keyword runs only know their page count once the searches have run ("planned")
+    total = 0 if keywords else len([s for s in load_sources() if s.type in types])
+    run = Run(id=uuid.uuid4().hex[:12], keywords=keywords, sources=channel_ids, fresh=fresh, total=total)
 
-    def on_progress(event: str, spec: SourceSpec | None) -> None:
-        if event == "crawling":
+    def on_progress(event: str, spec: SourceSpec | None = None, **info: Any) -> None:
+        if event == "searching":
+            run.current = info.get("label")
+        elif event == "planned":
+            run.total = info.get("total", run.total)
+        elif event == "crawling":
             run.current = f"Fetching {run.total} page{'s' if run.total != 1 else ''}"
         elif event == "extracting" and spec:
             run.current = spec.label or spec.url
@@ -165,7 +187,13 @@ def start_run(keywords: list[str], channel_ids: list[str], fresh: bool = True) -
 
     async def _go() -> None:
         try:
-            report = await ingest(types=types, fresh=fresh, on_progress=on_progress)
+            if keywords:
+                report = await ingest(
+                    keywords=keywords, channels=channel_ids, fresh=fresh, on_progress=on_progress,
+                    channel_names={c: CHANNELS[c]["name"] for c in channel_ids},
+                )
+            else:
+                report = await ingest(types=types, fresh=fresh, on_progress=on_progress)
             run.report = report.__dict__
             run.status = "done"
         except Exception as e:  # surfaced to the UI via GET /runs/{id}
@@ -188,26 +216,8 @@ def start_run(keywords: list[str], channel_ids: list[str], fresh: bool = True) -
 # --------------------------------------------------------------------------- requests (table rows)
 
 _LOCALE = {"GBP": "en-GB", "AED": "en-AE", "EUR": "en-IE", "USD": "en-US", "INR": "en-IN"}
-_COUNTRY = {"UK": "United Kingdom", "AE": "United Arab Emirates"}
+_COUNTRY = {"UK": "United Kingdom", "AE": "United Arab Emirates", "IN": "India"}
 _SIGNAL_TYPE = {"forum_post": "Forum", "news": "News", "competitor": "Competitor"}
-
-
-def _text_tender(t: Tender) -> str:
-    return " ".join(filter(None, [
-        t.title, t.description, t.buyer_name, t.reference, t.incumbent_supplier,
-        (t.service_type or "").replace("_", " "), " ".join(t.d365_products),
-    ])).lower()
-
-
-def _text_signal(s: Signal) -> str:
-    return " ".join(filter(None, [
-        s.title, s.summary, s.organisation, (s.intent or "").replace("_", " "), s.from_system, s.to_system,
-        " ".join(s.d365_products), " ".join(s.key_facts),
-    ])).lower()
-
-
-def _first_match(text: str, keywords: list[str]) -> str | None:
-    return next((k for k in keywords if k.strip() and k.strip().lower() in text), None)
 
 
 def _source_name(source_type: str, url: str) -> str:
@@ -265,27 +275,29 @@ def _signal_row(s: Signal, today: date) -> dict[str, Any]:
 
 
 async def requests(keywords: list[str] | None = None, channel_ids: list[str] | None = None) -> list[dict[str, Any]]:
-    """All leads as table rows, best first. With `keywords`, only rows matching at least one
-    (case-insensitive substring of title/description/buyer/products/...), tagged with it.
-    With `channel_ids`, only rows from those channels."""
-    keywords = [k.strip() for k in (keywords or []) if k.strip()]
+    """All leads as table rows, best first. With `keywords`, only the rows a site search for
+    one of them found (`search_keywords`, case-insensitive) — the result of "Run search",
+    not a text filter over everything saved. With `channel_ids`, only rows from those channels.
+    Each row carries `keyword` (the first requested keyword that found it, else the first
+    keyword that ever found it) and `keywords` (all of them)."""
+    wanted = {k.strip().lower(): k.strip() for k in (keywords or []) if k.strip()}
     types = types_for(channel_ids) if channel_ids else None
     today = date.today()
-    rows: list[dict[str, Any]] = []
     async with session_scope() as session:
         tenders = (await session.exec(select(Tender))).all()
         signals = (await session.exec(select(Signal))).all()
-    for t in tenders:
-        if types is None or t.source_type in types:
-            rows.append((_tender_row(t, today), _text_tender(t)))
-    for s in signals:
-        if types is None or s.source_type in types:
-            rows.append((_signal_row(s, today), _text_signal(s)))
+    pairs: list[tuple[dict[str, Any], list[str]]] = []
+    pairs += [(_tender_row(t, today), t.search_keywords or []) for t in tenders if types is None or t.source_type in types]
+    pairs += [(_signal_row(s, today), s.search_keywords or []) for s in signals if types is None or s.source_type in types]
     out = []
-    for row, text in rows:
-        kw = _first_match(text, keywords) if keywords else None
-        if keywords and kw is None:
-            continue
+    for row, found_by in pairs:
+        if wanted:
+            kw = next((k for k in found_by if k.lower() in wanted), None)
+            if kw is None:
+                continue
+        else:
+            kw = found_by[0] if found_by else None
         row["keyword"] = kw
+        row["keywords"] = found_by
         out.append(row)
     return sorted(out, key=lambda r: r["match"], reverse=True)

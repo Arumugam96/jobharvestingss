@@ -960,12 +960,27 @@ export function getFinderPhoneStatus({ personIds = [], itemIds = [] } = {}) {
 
 // ── Outreach (LLM email / LinkedIn generation + send) ──────────────────────────
 
-/** POST /outreach/generate-email — draft a recruiter email; returns {subject, body, from_email, to_email, client_type, tone, fallback_used, attachment_name}. */
-export function generateOutreachEmail({ job_id, mode, regenerate } = {}) {
+/** POST /outreach/generate-email — draft a recruiter email; returns {subject, body, from_email, to_email, client_type, tone, fallback_used, template_id, …}.
+ * `template` is an id from GET /outreach/templates; empty → the backend picks one. */
+export function generateOutreachEmail({ job_id, mode, regenerate, template } = {}) {
   return request("/outreach/generate-email", {
     method: "POST",
-    body: JSON.stringify({ job_id, mode, regenerate: !!regenerate }),
+    body: JSON.stringify({ job_id, mode, regenerate: !!regenerate, template: template || "" }),
   });
+}
+
+/** GET /outreach/templates — initial-email templates; returns {templates: [{id, label}]}. */
+export function listOutreachTemplates() {
+  return request("/outreach/templates");
+}
+
+/** GET /outreach/template-stats — per-template {template_id, label, sent, opened, replied, open_rate, reply_rate}. */
+export function getOutreachTemplateStats({ date_from, date_to } = {}) {
+  const qs = new URLSearchParams();
+  if (date_from) qs.set("date_from", date_from);
+  if (date_to) qs.set("date_to", date_to);
+  qs.set("tz_offset_min", String(new Date().getTimezoneOffset()));
+  return request(`/outreach/template-stats?${qs.toString()}`);
 }
 
 /** POST /outreach/generate-linkedin — draft a LinkedIn outreach message; returns {message, fallback_used}. */
@@ -978,12 +993,13 @@ export function generateLinkedinMessage({ job_id, regenerate } = {}) {
 
 /** POST /outreach/send-email — send the (possibly edited) email; returns {status, error, outreach_id}.
  * status may be "sent" | "failed" | "duplicate" (an initial email already sent; retry with force:true). */
-export function sendOutreachEmail({ job_id, to_email, from_email, subject, body, tone, client_type, fallback_used, parent_outreach_id, force } = {}) {
+export function sendOutreachEmail({ job_id, to_email, from_email, subject, body, tone, client_type, fallback_used, template_id, parent_outreach_id, force } = {}) {
   return request("/outreach/send-email", {
     method: "POST",
     body: JSON.stringify({
       job_id, to_email, from_email, subject, body, tone, client_type,
-      fallback_used: !!fallback_used, parent_outreach_id: parent_outreach_id || null, force: !!force,
+      fallback_used: !!fallback_used, template_id: template_id || "",
+      parent_outreach_id: parent_outreach_id || null, force: !!force,
     }),
   });
 }
@@ -1090,6 +1106,57 @@ export function markReplyRead(replyId, read = true) {
 /** POST /outreach/replies/read-all — mark every unread reply read. Returns { status, marked, unread }. */
 export function markAllRepliesRead() {
   return request("/outreach/replies/read-all", { method: "POST" });
+}
+
+// ── Dynamics 365 lead radar (RFP Discovery page) ─────────────────────────────
+
+/** URLSearchParams with one `key=value` per array element (FastAPI list query params). */
+function listQs(params) {
+  const usp = new URLSearchParams();
+  Object.entries(params || {}).forEach(([k, v]) => {
+    (Array.isArray(v) ? v : [v]).forEach((item) => {
+      if (item !== undefined && item !== null && item !== "") usp.append(k, item);
+    });
+  });
+  const s = usp.toString();
+  return s ? `?${s}` : "";
+}
+
+/** GET /dynamic365/connections — channels for the Connections picker, grouped:
+ * [{ group, items: [{ id, name, domain, connected, sources, labels, last_run, ok, failed }] }]. */
+export function getD365Connections() {
+  return request("/dynamic365/connections");
+}
+
+/** GET /dynamic365/requests — every lead as a table row, best match first. With `keywords`,
+ * only rows matching one of them (each tagged with `keyword`); with `sources`, only those channels. */
+export function getD365Requests({ keywords = [], sources = [] } = {}) {
+  return request(`/dynamic365/requests${listQs({ keywords, sources })}`);
+}
+
+/** POST /dynamic365/runs — start a background crawl { keywords, sources, fresh }. Returns the run
+ * ({ id, status, done, total, current, report, error, … }). 409 while another run is active —
+ * the body's `detail.run` is that run, so the caller can follow it instead. */
+export function startD365Run({ keywords, sources, fresh = true }) {
+  return request("/dynamic365/runs", { method: "POST", body: JSON.stringify({ keywords, sources, fresh }) });
+}
+
+/** GET /dynamic365/runs/{id} — poll one run. 404 after an API restart (runs are in memory). */
+export function getD365Run(runId) {
+  return request(`/dynamic365/runs/${encodeURIComponent(runId)}`);
+}
+
+/** GET /dynamic365/runs — recent runs, newest first (used to re-attach to a run still in progress). */
+export function listD365Runs() {
+  return request("/dynamic365/runs");
+}
+
+/** POST /dynamic365/leads/{kind}/{id}/outreach — draft a first email for a tender or signal.
+ * Returns { to_name, to_email, subject, body, method, caution }. */
+export function draftD365Outreach(leadKind, leadId) {
+  return request(`/dynamic365/leads/${encodeURIComponent(leadKind)}/${encodeURIComponent(leadId)}/outreach`, {
+    method: "POST",
+  });
 }
 
 // ── Downloads ────────────────────────────────────────────────────────────────

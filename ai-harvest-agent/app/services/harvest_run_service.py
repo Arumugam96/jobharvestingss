@@ -1443,6 +1443,27 @@ class HarvestRunService:
         result = await self._db.execute(stmt)  # tenant predicate closes the by-id IDOR
         return result.scalar_one_or_none()
 
+    async def open_roles_by_company(
+        self, companies: list[str], days: int = 30,
+    ) -> dict[str, int]:
+        """Distinct job titles harvested per company in the last `days` days, for this
+        tenant — the "company is hiring for several roles" signal the outreach template
+        selection uses (outreach_templates.select_template). Keys are the company names
+        lower-cased and trimmed (use open_roles_key); companies with no rows are absent."""
+        keys = {open_roles_key(c) for c in companies} - {""}
+        if not keys:
+            return {}
+        company_key = func.lower(func.trim(ScrapedJobORM.company))
+        since = datetime.now(timezone.utc) - timedelta(days=days)
+        stmt = apply_tenant(
+            select(company_key, func.count(func.distinct(func.lower(ScrapedJobORM.job_title))))
+            .where(company_key.in_(keys), ScrapedJobORM.created_at >= since)
+            .group_by(company_key),
+            ScrapedJobORM.tenant_id,
+        )
+        rows = (await self._db.execute(stmt)).all()
+        return {k: int(n) for k, n in rows}
+
     async def list_jobs_for_run(self, run_pk: str) -> list[ScrapedJobORM]:
         """All of one run's scraped jobs — used to build the post-harvest
         report (JSON/Excel) from the DB instead of harvest-time files."""
@@ -1794,6 +1815,11 @@ def recruiter_location(recruiter: RecruiterORM | None) -> str | None:
         if part and part.lower() not in {p.lower() for p in parts}:
             parts.append(part)
     return ", ".join(parts) or _txt(recruiter.location) or None
+
+
+def open_roles_key(company: str | None) -> str:
+    """Lookup key for HarvestRunService.open_roles_by_company (lower-cased, trimmed)."""
+    return (company or "").strip().lower()
 
 
 def scraped_job_view(job: ScrapedJobORM) -> dict[str, Any]:
