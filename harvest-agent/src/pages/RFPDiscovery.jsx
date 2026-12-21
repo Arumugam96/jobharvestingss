@@ -59,19 +59,9 @@ const MAX_KEYWORDS = 25; // required (starred) keywords per run; the API caps th
  * sent to POST /dynamic365/runs; unstarred pills are suggestions only.
  * ------------------------------------------------------------------------- */
 const LOCKED_KEYWORD = 'Dynamics 365';
-const SUGGESTED_KEYWORDS = [
-  'Business Central',
-  'Power Platform',
-  'Dynamics CRM',
-  'D365 Finance & Operations',
-  'ERP implementation',
-];
 let kwSeq = 0;
 const newKeyword = (text, starred, locked = false) => ({ id: `kw${++kwSeq}`, text, starred, locked });
-const seedKeywords = () => [
-  newKeyword(LOCKED_KEYWORD, true, true),
-  ...SUGGESTED_KEYWORDS.map((t) => newKeyword(t, false)),
-];
+const seedKeywords = () => [newKeyword(LOCKED_KEYWORD, true, true)];
 // required first (Dynamics 365 leads), then starred, then suggestions; stable within a group
 const orderKeywords = (list) =>
   [...list].sort((a, b) => b.locked - a.locked || b.starred - a.starred);
@@ -1120,8 +1110,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   /* ---- actions ---- */
   const unsearchable = allSources.filter((s) => !s.searchable).length;
   const ready = requiredKeywords.length > 0 && selected.length > 0;
-  const keywordsAtDefault =
-    keywords.length === SUGGESTED_KEYWORDS.length + 1 && requiredKeywords.length === 1;
+  const keywordsAtDefault = keywords.length === 1;
 
   const reset = () => {
     captureFlip();
