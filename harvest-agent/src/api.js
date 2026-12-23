@@ -795,9 +795,14 @@ export function getDiceResult(runId) {
 /** POST /run-linkedin-feed-agent — start a background LinkedIn vendor-lead harvest
  * (companies looking for staffing / recruitment vendors). `mode` = "both" (Home Feed +
  * post search), "feed" or "search"; omitted → the backend default. Returns
- * {job_id, run_id, mode, status:"running"}. Poll getHarvestStatus. */
-export function runLinkedinFeedAgent(mode) {
-  const qs = mode ? `?mode=${encodeURIComponent(mode)}` : "";
+ * {job_id, run_id, mode, queries, status:"running"}. Poll getHarvestStatus.
+ * `queries` (optional, max 25) replace the configured post-search phrases for this run —
+ * the RFP Discovery page's keyword search; the backend then defaults `mode` to "search". */
+export function runLinkedinFeedAgent(mode, queries = []) {
+  const params = new URLSearchParams();
+  if (mode) params.set("mode", mode);
+  queries.forEach((q) => params.append("queries", q));
+  const qs = params.toString() ? `?${params}` : "";
   return request(`/run-linkedin-feed-agent${qs}`, { method: "POST" });
 }
 

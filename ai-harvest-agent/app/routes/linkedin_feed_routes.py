@@ -5,7 +5,8 @@ LinkedIn vendor-opportunity lead-harvest API route (runs separately from the job
       Start a vendor-lead harvest (async): companies looking for staffing /
       recruitment vendors, read from the Home Feed ("feed"), LinkedIn post search
       for the configured vendor phrases ("search"), or both (default when
-      LINKEDIN_FEED_SEARCH_ENABLED=true).
+      LINKEDIN_FEED_SEARCH_ENABLED=true). Optional repeated `queries=` replace the
+      configured search phrases for that run (RFP Discovery's keyword search).
 
 Status is polled via the shared GET /harvest-status/{job_id} (the run carries a
 job_id, so the existing endpoint finds it) — no dedicated status route needed.
@@ -57,6 +58,7 @@ router = APIRouter(tags=["LinkedIn Feed Harvest"])
 
 _SOURCE = "LinkedIn Feed"
 _MODE_LABELS = {"both": "Feed + Search", "feed": "Home Feed", "search": "Post Search"}
+_MAX_QUERIES = 25  # keywords per run — same cap as the RFP Discovery (dynamic365) runs
 _SETUP_HINT = (
     "LinkedIn session is not authenticated. Run POST /linkedin-setup-session, log in "
     "at linkedin.com, close the browser, then re-run the LinkedIn vendor-lead harvest."
@@ -92,18 +94,22 @@ def _make_run_id() -> str:
 # Background task
 # ══════════════════════════════════════════════════════════════════════════════
 
-async def _run_feed_background(job_id: str, run_id: str, run_pk: str | None, mode: str) -> None:
+async def _run_feed_background(
+    job_id: str, run_id: str, run_pk: str | None, mode: str, queries: list[str] | None = None,
+) -> None:
     """Background entry point — always releases the single-flight guard."""
     try:
-        await _run_feed_background_impl(job_id, run_id, run_pk, mode)
+        await _run_feed_background_impl(job_id, run_id, run_pk, mode, queries)
     finally:
         run_guard.end()
 
 
 async def _run_feed_background_impl(
-    job_id: str, run_id: str, run_pk: str | None, mode: str,
+    job_id: str, run_id: str, run_pk: str | None, mode: str, queries: list[str] | None = None,
 ) -> None:
     """Harvest LinkedIn vendor leads (Home Feed and/or post search, per `mode`) and record progress/results in JobTracker and the DB.
+
+    `queries` (non-empty) replaces the configured post-search phrases for this run.
 
     Leads are inserted batch by batch as they are found; at the end the run's job set is replaced
     with the final list and the LLM call log stored. Ends the run as "success", "no_results" or
@@ -186,7 +192,7 @@ async def _run_feed_background_impl(
         """Run the feed agent; returns (leads, token usage, LLM call log)."""
         leads = await agent.harvest(
             headless=headless, slow_mo=slow_mo, on_status=_on_status, on_batch=_on_batch,
-            mode=mode,
+            mode=mode, queries=queries,
         )
         return leads, agent.get_token_usage(), agent.get_llm_call_log()
 
@@ -329,7 +335,14 @@ async def run_linkedin_feed_agent(
         None,
         description='Where to read posts: "feed" (Home Feed), "search" (post search for the '
                     'configured vendor phrases) or "both". Default: "both" when '
-                    'LINKEDIN_FEED_SEARCH_ENABLED=true, else "feed".',
+                    'LINKEDIN_FEED_SEARCH_ENABLED=true, else "feed". With `queries` the '
+                    'default is "search".',
+    ),
+    queries: list[str] | None = Query(
+        None,
+        description="Post-search keywords for this run (repeat the param, max 25), replacing "
+                    "the configured LINKEDIN_FEED_SEARCH_QUERIES. Used by the RFP Discovery page. "
+                    'Ignored by mode="feed" (the Home Feed has no keyword).',
     ),
 ) -> Any:
     """
@@ -345,13 +358,32 @@ async def run_linkedin_feed_agent(
     Returns 202 with a `job_id`; poll **GET /harvest-status/{job_id}** for progress.
     """
     settings = get_settings()
+    # Keyword run (RFP Discovery): de-duplicated, case-insensitively, in the given order.
+    custom_queries: list[str] = []
+    for q in queries or []:
+        q = " ".join(q.split())
+        if q and q.lower() not in {c.lower() for c in custom_queries}:
+            custom_queries.append(q)
+    if len(custom_queries) > _MAX_QUERIES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"at most {_MAX_QUERIES} search keywords per run",
+        )
     if mode is None:
-        mode = "both" if settings.linkedin_feed_search_enabled else "feed"
+        if custom_queries:
+            mode = "search"
+        else:
+            mode = "both" if settings.linkedin_feed_search_enabled else "feed"
     if mode not in MODES:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"mode must be one of {list(MODES)}",
         )
+    if mode == "feed":
+        custom_queries = []  # the Home Feed takes no keyword
+    search_queries = (
+        (custom_queries or settings.linkedin_feed_search_query_list) if mode != "feed" else []
+    )
     run_id = _make_run_id()
     # The run uses the Rule Engine's active LinkedIn account (sources.linkedin_account);
     # recorded on the run so the history shows which account harvested it.
@@ -386,15 +418,17 @@ async def run_linkedin_feed_agent(
             filters_snapshot={
                 "mode": mode,
                 "linkedin_account": account,
-                "search_queries": settings.linkedin_feed_search_query_list if mode != "feed" else [],
+                "search_queries": search_queries,
+                # True = keywords given for this run (RFP Discovery), not the configured phrases
+                "custom_queries": bool(custom_queries),
                 "search_date_posted": settings.linkedin_feed_search_date_posted if mode != "feed" else "",
             },
             started_at=datetime.now(timezone.utc),
         ))
         logger.info("linkedin_feed_queued", job_id=job_id, run_id=run_id, mode=mode,
-                    linkedin_account=account)
+                    linkedin_account=account, custom_queries=custom_queries or None)
         asyncio.create_task(
-            _run_feed_background(job_id, run_id, run_pk, mode),
+            _run_feed_background(job_id, run_id, run_pk, mode, custom_queries or None),
             name=f"linkedin-feed-{job_id}",
         )
     except Exception:
@@ -409,6 +443,7 @@ async def run_linkedin_feed_agent(
             "run_id":  run_id,
             "source":  _SOURCE,
             "mode":    mode,
+            "queries": custom_queries,
             "linkedin_account": account,
             "status":  "running",
             "message": f"LinkedIn vendor-lead harvest started ({_MODE_LABELS[mode]}, "
@@ -431,9 +466,15 @@ async def list_linkedin_feed_results() -> Any:
     results = []
     for r in runs:
         row = run_to_result_summary(r)
-        mode = (r.filters_snapshot or {}).get("mode") or "feed"  # pre-mode runs were feed-only
+        snap = r.filters_snapshot or {}
+        mode = snap.get("mode") or "feed"  # pre-mode runs were feed-only
         row["mode"] = mode
+        row["custom_queries"] = bool(snap.get("custom_queries"))
+        row["queries"] = list(snap.get("search_queries") or [])
         row["keyword"] = _MODE_LABELS.get(mode, mode)
+        if row["custom_queries"]:
+            # keyword run (RFP Discovery): show what was searched
+            row["keyword"] += " · " + ", ".join(row["queries"])
         results.append(row)
     return {"total_runs": len(results), "results": results}
 
@@ -453,6 +494,8 @@ async def get_linkedin_feed_result(run_id: str) -> Any:
         "status":      run.status,
         "source":      _SOURCE,
         "mode":        (run.filters_snapshot or {}).get("mode") or "feed",
+        "custom_queries": bool((run.filters_snapshot or {}).get("custom_queries")),
+        "queries":     list((run.filters_snapshot or {}).get("search_queries") or []),
         "total_found": run.combined_count,
         "jobs":        [scraped_job_view(j) for j in run.jobs],
         "token_usage": run.token_usage or {},

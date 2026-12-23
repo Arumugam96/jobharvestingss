@@ -925,13 +925,17 @@ class LinkedInFeedAgent:
         on_status: StatusCallback | None = None,
         on_batch: BatchCallback | None = None,
         mode: str | None = None,
+        queries: list[str] | None = None,
     ) -> list[FeedLead]:
         """Read posts from the Home Feed and/or post search (`mode`), then return
-        validated prospect-company leads. Raises FeedAuthError when the session is
-        not authenticated, ValueError for an unknown mode."""
+        validated prospect-company leads. `queries` (non-empty) replaces the configured
+        post-search phrases for this run — the RFP Discovery page's keywords. Raises
+        FeedAuthError when the session is not authenticated, ValueError for an unknown mode."""
         mode = mode or self.default_mode()
         if mode not in MODES:
             raise ValueError(f"Unknown LinkedIn feed mode {mode!r}; expected one of {MODES}")
+        if queries:
+            self._search_queries = list(queries)
 
         from app.scrapers.browser_manager import BrowserManager, PersistentBrowserManager
         from app.services.config_service import ConfigService

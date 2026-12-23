@@ -2,6 +2,7 @@
 extraction paths."""
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from contextvars import ContextVar
@@ -37,11 +38,12 @@ class _ResponseValidationError(Exception):
 _PROVIDER_CLAUDE = "claude"
 _PROVIDER_OLLAMA = "ollama"
 _PROVIDER_OPENROUTER = "openrouter"
-# Per-call ceiling before the local LLM is declared down. Hardcoded default (not
-# env-configurable by design) — a dead/slow Ollama surfaces after this instead of
-# stalling on the old 500s. The circuit breaker means only the first call pays it.
-_LOCAL_LLM_TIMEOUT_S = 300.0
-_OPENROUTER_TIMEOUT_S = 90.0
+# How long every provider (local Ollama, OpenRouter, Claude) is given to return a
+# response: 5 minutes. Hardcoded default (not env-configurable by design) — a
+# dead/slow server surfaces after this instead of stalling.
+_LLM_RESPONSE_TIMEOUT_S = 300.0
+_LOCAL_LLM_TIMEOUT_S = _LLM_RESPONSE_TIMEOUT_S
+_OPENROUTER_TIMEOUT_S = _LLM_RESPONSE_TIMEOUT_S
 # Context window sent with every local Ollama request. Pinned so a large extraction
 # prompt isn't silently truncated by a smaller server default; keep it matched to the
 # Ollama host's OLLAMA_CONTEXT_LENGTH so the model stays loaded at one size.
@@ -57,6 +59,15 @@ _LOCAL_NUM_PREDICT = 2048
 _LOCAL_LOOP_RETRY_TEMPERATURE = 0.4
 _LOCAL_LOOP_RETRY_REPEAT_PENALTY = 1.3
 _OLLAMA_REPEAT_LIMIT_MARKER = "token repeat limit"
+# Transient local-LLM failures (connection refused/reset, timeout, HTTP 429/5xx) are
+# retried in place before the call is given up on: one wait per retry, so
+# len(_LOCAL_RETRY_WAITS_S) + 1 attempts in total.
+_LOCAL_RETRY_WAITS_S: tuple[float, ...] = (10.0, 30.0)
+_LOCAL_RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+# After every attempt of a call has failed, later calls fail fast for this long
+# instead of each paying the retries again; once it passes the server is tried
+# again (it used to stay switched off for the rest of the run).
+_LOCAL_DOWN_COOLDOWN_S = 60.0
 
 
 def _is_repeat_limit_abort(response: httpx.Response) -> bool:
@@ -65,6 +76,22 @@ def _is_repeat_limit_abort(response: httpx.Response) -> bool:
         response.status_code == 500
         and _OLLAMA_REPEAT_LIMIT_MARKER in response.text.lower()
     )
+
+
+def _local_failure_reason(exc: httpx.TransportError | httpx.HTTPStatusError) -> tuple[str, bool]:
+    """(short reason for the error message, whether retrying might help) for a failed
+    local-LLM request. A 4xx other than 408/429 (e.g. model not found) won't fix
+    itself on retry."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return f"HTTP {status}", status in _LOCAL_RETRYABLE_STATUS
+    if isinstance(exc, httpx.ConnectError):
+        return "connection refused", True
+    if isinstance(exc, httpx.TimeoutException):
+        return f"timed out after {_LOCAL_LLM_TIMEOUT_S}s", True
+    return f"connection error: {type(exc).__name__}", True
+
+
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 # Tracks tenacity's attempt count for the retry-decorated call made by the
@@ -258,14 +285,17 @@ class LLMService:
         Creates the AsyncAnthropic client eagerly; no network call is made here.
         """
         self._anthropic_api_key = settings.anthropic_api_key
-        self.anthropic_client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key)
+        self.anthropic_client = anthropic.AsyncAnthropic(
+            api_key=settings.anthropic_api_key, timeout=_LLM_RESPONSE_TIMEOUT_S
+        )
         self.anthropic_model = settings.anthropic_model
         self.anthropic_max_tokens = settings.anthropic_max_tokens
         self.anthropic_temperature = settings.anthropic_temperature
         self._extraction_llm_model = settings.extraction_llm_model
         self._local_llm_url = settings.local_llm_url
         self._local_llm_model = settings.local_llm_model
-        self._local_llm_down = False
+        # monotonic time until which the local LLM is treated as down (0 = up)
+        self._local_llm_down_until = 0.0
         self._openrouter_api_key = settings.openrouter_api_key
         self._openrouter_model = settings.openrouter_model
         self._extraction_fallback_model = settings.extraction_fallback_model
@@ -575,8 +605,9 @@ class LLMService:
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=10),
-        # A down/misconfigured local server won't recover within the backoff —
-        # fail fast instead of retrying (the 300s timeout would otherwise be paid 3×).
+        # Server outages (connection/timeout/HTTP errors) are retried inside the
+        # method with their own backoff and surface as LLMUnavailableError —
+        # don't retry those a second time here.
         retry=retry_if_not_exception_type(LLMUnavailableError),
         reraise=True,
         after=_track_attempt,
@@ -592,11 +623,14 @@ class LLMService:
         into emitting JSON."""
         url = f"{self._local_llm_url.rstrip('/')}/api/generate"
 
-        # Circuit breaker: the server was already confirmed down earlier this run
-        # — fail immediately instead of paying the full timeout again.
-        if self._local_llm_down:
+        # Short cooldown after a call exhausted all its retries — fail fast until it
+        # passes, then try the server again (it is not switched off for the run).
+        cooldown_left = self._local_llm_down_until - time.monotonic()
+        if cooldown_left > 0:
             raise LLMUnavailableError(
-                self._local_llm_unavailable_msg(model, url, "already unavailable this run")
+                self._local_llm_unavailable_msg(
+                    model, url, f"failed recently; retrying in {int(cooldown_left) + 1}s"
+                )
             )
 
         # num_ctx pins the context window so a large extraction prompt isn't truncated;
@@ -619,47 +653,53 @@ class LLMService:
             payload["system"] = system
 
         logger.info("local_llm_request_started", model=model, prompt_chars=len(prompt))
-        try:
-            response = await self._post_local(url, payload)
-            if _is_repeat_limit_abort(response):
-                # The model looped on this prompt — the server is healthy. Retry once
-                # with stronger anti-repetition sampling before giving up on it.
-                logger.warning(
-                    "local_llm_repeat_loop_retry", model=model, prompt_chars=len(prompt),
-                )
-                options["temperature"] = _LOCAL_LOOP_RETRY_TEMPERATURE
-                options["repeat_penalty"] = _LOCAL_LOOP_RETRY_REPEAT_PENALTY
+        max_attempts = len(_LOCAL_RETRY_WAITS_S) + 1
+        attempt = 0
+        while True:
+            attempt += 1
+            _retry_attempts.set(attempt)  # call-log retry_count reflects these retries
+            try:
                 response = await self._post_local(url, payload)
                 if _is_repeat_limit_abort(response):
-                    # Still looping: fail over to the next provider for THIS prompt
-                    # only. Do not trip the circuit breaker — later calls are fine.
-                    logger.error(
-                        "local_llm_repeat_loop_aborted", model=model, prompt_chars=len(prompt),
+                    # The model looped on this prompt — the server is healthy. Retry once
+                    # with stronger anti-repetition sampling before giving up on it.
+                    logger.warning(
+                        "local_llm_repeat_loop_retry", model=model, prompt_chars=len(prompt),
                     )
-                    raise LLMUnavailableError(
-                        f"Local LLM '{model}' got stuck in a repetition loop on this prompt "
-                        f"(token repeat limit reached)"
+                    options["temperature"] = _LOCAL_LOOP_RETRY_TEMPERATURE
+                    options["repeat_penalty"] = _LOCAL_LOOP_RETRY_REPEAT_PENALTY
+                    response = await self._post_local(url, payload)
+                    if _is_repeat_limit_abort(response):
+                        # Still looping: give up on THIS prompt only. No cooldown —
+                        # the server is fine and later calls should go through.
+                        logger.error(
+                            "local_llm_repeat_loop_aborted", model=model, prompt_chars=len(prompt),
+                        )
+                        raise LLMUnavailableError(
+                            f"Local LLM '{model}' got stuck in a repetition loop on this prompt "
+                            f"(token repeat limit reached)"
+                        )
+                response.raise_for_status()
+                break
+            except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                reason, retryable = _local_failure_reason(exc)
+                if retryable and attempt < max_attempts:
+                    wait_s = _LOCAL_RETRY_WAITS_S[attempt - 1]
+                    logger.warning(
+                        "local_llm_retry", url=url, model=model, attempt=attempt,
+                        max_attempts=max_attempts, wait_s=wait_s, reason=reason,
                     )
-            response.raise_for_status()
-        except httpx.ConnectError as exc:
-            self._local_llm_down = True
-            logger.error("local_llm_connection_failed", url=url, model=model, error=str(exc))
-            raise LLMUnavailableError(self._local_llm_unavailable_msg(model, url, "connection refused")) from exc
-        except httpx.TimeoutException as exc:
-            self._local_llm_down = True
-            logger.error("local_llm_timeout", url=url, model=model, timeout_s=_LOCAL_LLM_TIMEOUT_S)
-            raise LLMUnavailableError(
-                self._local_llm_unavailable_msg(model, url, f"timed out after {_LOCAL_LLM_TIMEOUT_S}s")
-            ) from exc
-        except httpx.HTTPStatusError as exc:
-            self._local_llm_down = True
-            logger.error(
-                "local_llm_http_error", url=url, model=model,
-                status=exc.response.status_code, body=exc.response.text[:300],
-            )
-            raise LLMUnavailableError(
-                self._local_llm_unavailable_msg(model, url, f"HTTP {exc.response.status_code}")
-            ) from exc
+                    await asyncio.sleep(wait_s)
+                    continue
+                self._local_llm_down_until = time.monotonic() + _LOCAL_DOWN_COOLDOWN_S
+                logger.error(
+                    "local_llm_unavailable", url=url, model=model, attempts=attempt,
+                    reason=reason, cooldown_s=_LOCAL_DOWN_COOLDOWN_S,
+                    body=exc.response.text[:300] if isinstance(exc, httpx.HTTPStatusError) else None,
+                )
+                raise LLMUnavailableError(
+                    self._local_llm_unavailable_msg(model, url, reason)
+                ) from exc
 
         data = response.json()
         prompt_eval_count = data.get("prompt_eval_count", 0)

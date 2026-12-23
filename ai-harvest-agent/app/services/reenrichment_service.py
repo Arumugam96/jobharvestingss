@@ -29,7 +29,8 @@ logger = structlog.get_logger(__name__)
 # NO success in between before the sweep stops early. A single bad-JSON row no longer
 # aborts the whole backlog: it's recorded and skipped, staying pending for a later run;
 # only a genuine streak (a real outage) trips this. Kept small because the
-# _local_llm_down circuit breaker makes a truly-down server fail these near-instantly.
+# local-LLM cooldown (LLMService._local_llm_down_until) makes a truly-down server fail
+# these near-instantly once one call has exhausted its retries.
 _CONSECUTIVE_FAILURE_LIMIT = 5
 
 
@@ -101,8 +102,8 @@ async def run_reenrichment_sweep(
             # one so a single bad extraction no longer aborts the whole backlog; it
             # stays pending for a later run. Only stop early once failures pile up with
             # no success in between (_CONSECUTIVE_FAILURE_LIMIT) — that streak means a
-            # genuine outage, so there's no point walking the rest (and _local_llm_down
-            # makes those remaining calls fail near-instantly anyway).
+            # genuine outage, so there's no point walking the rest (and the local-LLM
+            # cooldown makes those remaining calls fail near-instantly anyway).
             await db_write(lambda db: HarvestRunService(db).bump_reenrichment_attempt(t["id"]))
             summary["still_pending"] += 1
             consecutive_failures += 1

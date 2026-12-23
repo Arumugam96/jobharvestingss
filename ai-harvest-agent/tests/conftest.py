@@ -13,6 +13,15 @@ import pytest_asyncio
 # ── No real LLM calls from the Naukri harvester in tests ──────────────────────
 
 @pytest.fixture(autouse=True)
+def _no_local_llm_retry_waits(monkeypatch):
+    """The local LLM retries transient failures after 10s/30s waits — keep the same
+    number of attempts in tests but skip the real sleeping."""
+    import app.services.llm_service as llm_service
+
+    monkeypatch.setattr(llm_service, "_LOCAL_RETRY_WAITS_S", (0.0, 0.0))
+
+
+@pytest.fixture(autouse=True)
 def _login_required_state_isolated(monkeypatch, tmp_path):
     """The global login-needed registry persists to data/sessions/login_required.json
     — the real (bind-mounted) data dir. Any test path that raises a request (e.g.

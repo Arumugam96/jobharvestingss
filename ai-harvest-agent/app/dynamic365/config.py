@@ -28,8 +28,9 @@ class Settings(BaseSettings):
     http_user_agent: str = "contact-sourcing-demo/0.1"
     crawl_page_timeout_ms: int = 60_000
     # Upper bound for extracting ONE source (follow-up fetches, PDF parsing, optional LLM).
-    # A source that exceeds it is logged as failed and the run moves on.
-    source_timeout_s: int = 300
+    # A source that exceeds it is logged as failed and the run moves on. Kept above the
+    # LLM's 5-minute response timeout so page fetches + a slow LLM reply still fit.
+    source_timeout_s: int = 420
     # Days ahead of a contract end/renewal date that we treat as "in window"
     renewal_window_days: int = 365
     # Keyword search (RFP Discovery "Run search"): at most this many results are read per

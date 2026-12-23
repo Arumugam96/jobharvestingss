@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Eye, Loader2, Play, AlertTriangle } from "lucide-react";
 import StopHarvestButton from "../components/StopHarvestModal";
 import { makeStallWatch, STALL_WARN_MS, STALL_WARN_MSG } from "../stallWatch";
+import { FEED_MODES, feedLeadKind, pollHarvestJob } from "../linkedinFeed";
 import {
-  getHarvestStatus, getActiveRun, ApiError,
+  getActiveRun, ApiError,
   runLinkedinAgent, getLinkedinResults, getLinkedinResult,
   runNaukriAgent, getNaukriResults, getNaukriResult,
   runDiceAgent, getDiceResults, getDiceResult,
@@ -21,13 +22,6 @@ const SOURCE_TABS = [
   // LinkedIn Home Feed leads — async run (202 + poll), unlike the synchronous
   // job-board runs above; `async: true` switches SourceRunsPage to the poll flow.
   { key: "feed",     label: "LinkedIn Feed", run: runLinkedinFeedAgent, list: getLinkedinFeedResults, one: getLinkedinFeedResult, async: true },
-];
-
-// Where the LinkedIn Feed (vendor-lead) run reads posts — each can be run on its own.
-const FEED_MODES = [
-  { value: "both",   label: "Feed + Search" },
-  { value: "feed",   label: "Home Feed only" },
-  { value: "search", label: "Post Search only" },
 ];
 
 /**
@@ -51,7 +45,7 @@ export default function SourceRunsPage({ harvestRunning, setHarvestRunning }) {
   const [stallWarn, setStallWarn] = useState(""); // amber "no progress" notice while a run is stalled
   const [viewing, setViewing] = useState(null); // { runId, jobs } | null
   const [feedMode, setFeedMode] = useState("both"); // LinkedIn Feed tab: where to read posts
-  const pollTimer = useRef(null); // async feed run: recursive setTimeout handle
+  const pollTimer = useRef(null); // async feed run: pollHarvestJob's cancel function
   const stallWatch = useRef(makeStallWatch());
   const syncStallTimer = useRef(null); // synchronous single-source run: one-shot stall notice
   const activeRunTimer = useRef(null); // dropped synchronous run: GET /active-run watch
@@ -74,8 +68,8 @@ export default function SourceRunsPage({ harvestRunning, setHarvestRunning }) {
     }
   }, []);
 
-  useEffect(() => { clearTimeout(pollTimer.current); clearTimeout(syncStallTimer.current); setStallWarn(""); setViewing(null); fetchResults(current); }, [tab]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => { clearTimeout(pollTimer.current); clearTimeout(syncStallTimer.current); clearTimeout(activeRunTimer.current); }, []); // clear timers on unmount
+  useEffect(() => { pollTimer.current?.(); clearTimeout(syncStallTimer.current); setStallWarn(""); setViewing(null); fetchResults(current); }, [tab]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => { pollTimer.current?.(); clearTimeout(syncStallTimer.current); clearTimeout(activeRunTimer.current); }, []); // clear timers on unmount
 
   /** After a synchronous run request was cut off, poll GET /active-run every 15s and keep the
    * Run controls locked while the backend reports a run in progress; once it reports none,
@@ -102,21 +96,21 @@ export default function SourceRunsPage({ harvestRunning, setHarvestRunning }) {
   // Poll a background feed run to completion (reuses GET /harvest-status; the run
   // carries a job_id). action_required = LinkedIn session not authenticated.
   const pollFeed = (jobId, feedTab) => {
-    /** One status poll: reschedule every 6s while running, otherwise report the outcome,
-     * reload results on success and release the run lock. */
-    const tick = async () => {
-      try {
-        const st = await getHarvestStatus(jobId);
-        if (st.status === "running") {
-          setRunMessage(st.message || "Harvesting LinkedIn — collecting & classifying posts…");
-          // Watchdog: warn (without failing) if message + count freeze for 2 min —
-          // e.g. the extraction LLM is down and each call is waiting out its timeout.
-          const { stalled } = stallWatch.current.note(`${st.message || ""}|${st.combined ?? 0}`);
-          setStallWarn(stalled ? STALL_WARN_MSG : "");
-          pollTimer.current = setTimeout(tick, 6000);
-          return;
-        }
-        setStallWarn("");
+    /** Run ended (or polling failed): clear the stall notice and release the run lock. */
+    const release = () => {
+      setStallWarn("");
+      setRunning(false);
+      setHarvestRunning(false);
+    };
+    pollTimer.current = pollHarvestJob(jobId, {
+      stallWatch: stallWatch.current,
+      onProgress: (st, stalled) => {
+        setRunMessage(st.message || "Harvesting LinkedIn — collecting & classifying posts…");
+        // Watchdog: warn (without failing) if message + count freeze for 2 min —
+        // e.g. the extraction LLM is down and each call is waiting out its timeout.
+        setStallWarn(stalled ? STALL_WARN_MSG : "");
+      },
+      onDone: (st) => {
         if (st.status === "action_required") {
           setRunMessage(st.error || st.message || "LinkedIn session not authenticated — connect LinkedIn (Rule Engine) and retry.");
         } else if (st.status === "failed") {
@@ -125,14 +119,13 @@ export default function SourceRunsPage({ harvestRunning, setHarvestRunning }) {
           setRunMessage(`${st.status === "success" ? "Success" : "No results"} — ${st.combined ?? 0} vendor leads extracted (run_id: ${st.run_id}).`);
           fetchResults(feedTab);
         }
-      } catch (err) {
+        release();
+      },
+      onError: (err) => {
         setRunMessage(err instanceof ApiError ? `Failed: ${err.message}` : "Lost contact with the backend while polling.");
-      }
-      setStallWarn("");
-      setRunning(false);
-      setHarvestRunning(false);
-    };
-    tick();
+        release();
+      },
+    });
   };
 
   /** Start a harvest for the current tab (refused while another harvest runs); async runs
@@ -289,8 +282,7 @@ export default function SourceRunsPage({ harvestRunning, setHarvestRunning }) {
                         <td className="ha-td">
                           <div style={{ fontWeight: 600 }}>{j.job_title}</div>
                           <div style={{ fontSize: 12, color: C.textSoft }}>
-                            {j.job_type === "urgent_direct_hiring" ? "Urgent IT hiring"
-                              : j.job_type === "vendor_registration" ? "Vendor registration" : "Vendor requirement"}
+                            {feedLeadKind(j.job_type)}
                             {j.hiring_entity && j.hiring_entity !== "Ambiguous" ? ` · ${j.hiring_entity}` : ""}
                           </div>
                         </td>

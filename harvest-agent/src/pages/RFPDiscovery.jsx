@@ -5,12 +5,13 @@
  *
  *   Field 1 · Keywords     manual multi-add (Enter, comma or Tab commits a keyword;
  *                          paste splits on commas / newlines). Keywords show as
- *                          pills below the input: a blue star marks a keyword as
- *                          required (data is fetched for it), an empty star is a
- *                          suggestion that is not searched. "Dynamics 365" is
- *                          always required. Pills animate with FLIP (useFlipList).
+ *                          pills below the input with an empty star; the user
+ *                          clicks a star to mark that keyword required (only
+ *                          required keywords are searched). No keyword is preset.
+ *                          Pills animate with FLIP (useFlipList).
  *   Field 2 · Connections  grouped multi-select of the sites where governments
- *                          and companies publish RFPs
+ *                          and companies publish RFPs, plus "LinkedIn posts"
+ *                          (LinkedIn post search for the same keywords)
  *
  * API (Dynamics 365 lead radar, ai-harvest-agent/app/dynamic365/routes.py)
  *   GET  /dynamic365/connections   -> the Connections picker
@@ -18,11 +19,25 @@
  *   POST /dynamic365/runs          -> start a crawl { keywords, sources }; 409 while
  *                                     another run is active (detail.run = that run)
  *   GET  /dynamic365/runs[/{id}]   -> poll progress { status, done, total, current }
+ *
+ * API (LinkedIn Feed harvest, ai-harvest-agent/app/routes/linkedin_feed_routes.py) —
+ * the same run the Source Runs page's "LinkedIn Feed" tab starts, here with keywords:
+ *   POST /run-linkedin-feed-agent?mode=&queries=…  -> 202 { job_id, run_id }; 409 while
+ *                                     any harvest runs (shared Chrome profile)
+ *   GET  /harvest-status/{job_id}  -> poll (pollHarvestJob, src/linkedinFeed.js)
+ *   GET  /linkedin-feed-results[/{run_id}] -> keyword runs (custom_queries) + their leads
  */
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { getD365Connections, getD365Requests, getD365Run, listD365Runs, startD365Run } from '../api';
+import {
+  getD365Connections, getD365Requests, getD365Run, listD365Runs, startD365Run,
+  getActiveRun, runLinkedinFeedAgent, getLinkedinFeedResults, getLinkedinFeedResult, ApiError,
+} from '../api';
 import { openInNewTab } from '../lib/openLink';
+import { useHarvestData } from '../HarvestDataContext';
+import StopHarvestButton from '../components/StopHarvestModal';
+import { FEED_MODES, feedLeadKind, pollHarvestJob } from '../linkedinFeed';
+import { makeStallWatch, STALL_WARN_MSG } from '../stallWatch';
 import {
   Search,
   Plus,
@@ -52,20 +67,91 @@ const T = {
   surface: '#FFFFFF',
 };
 
-const MAX_KEYWORDS = 25; // required (starred) keywords per run; the API caps the list at 25
+const MAX_KEYWORDS = 25; // keywords per search; both run APIs cap the list at 25
 
 /* ── keyword pills ───────────────────────────────────────────────────────────
- * Each keyword is { id, text, starred, locked }. Starred = required, so it is
- * sent to POST /dynamic365/runs; unstarred pills are suggestions only.
+ * Each keyword is { id, text, starred }. Typed keywords start unstarred; the
+ * user clicks a star to make one required. Only starred (required) keywords are
+ * sent to the runs; unstarred pills are kept as suggestions.
  * ------------------------------------------------------------------------- */
-const LOCKED_KEYWORD = 'Dynamics 365';
 let kwSeq = 0;
-const newKeyword = (text, starred, locked = false) => ({ id: `kw${++kwSeq}`, text, starred, locked });
-const seedKeywords = () => [newKeyword(LOCKED_KEYWORD, true, true)];
-// required first (Dynamics 365 leads), then starred, then suggestions; stable within a group
-const orderKeywords = (list) =>
-  [...list].sort((a, b) => b.locked - a.locked || b.starred - a.starred);
-const countStarred = (list) => list.filter((k) => k.starred).length;
+const newKeyword = (text, starred = false) => ({ id: `kw${++kwSeq}`, text, starred });
+const seedKeywords = () => [];
+// required first, then suggestions; stable within a group
+const orderKeywords = (list) => [...list].sort((a, b) => b.starred - a.starred);
+
+/* ── LinkedIn source ─────────────────────────────────────────────────────────
+ * Not a dynamic365 channel: picking it starts the LinkedIn Feed harvest (post
+ * search for the required keywords) next to the RFP crawl. Its leads are
+ * scraped_jobs rows (source "LinkedIn Feed") mapped onto this table's row shape.
+ * ------------------------------------------------------------------------- */
+const LI_ID = 'linkedin-posts';
+const LI_SOURCE = {
+  id: LI_ID, name: 'LinkedIn posts', domain: 'linkedin.com', searchable: true, linkedin: true,
+};
+const LI_GROUP = { group: 'Social · LinkedIn', items: [LI_SOURCE] };
+const LI_SAVED_RUNS = 10; // keyword runs whose leads the landing list loads
+// The Home Feed takes no keyword, so a keyword search offers post search (default) or both.
+const LI_MODES = ['search', 'both'].map((v) => FEED_MODES.find((m) => m.value === v));
+
+/** One LinkedIn Feed lead (GET /linkedin-feed-results/{id}) as a table row. The lead
+ * doesn't record which query found it, so the keyword is the first searched keyword
+ * its post mentions — or, for a post-search run of a single keyword, that keyword. */
+function feedLeadRow(j, queries, mode) {
+  const hay = `${j.job_title || ''} ${j.company || ''} ${j.job_description || ''}`.toLowerCase();
+  const keyword = queries.find((q) => hay.includes(q.toLowerCase()))
+    || (mode === 'search' && queries.length === 1 ? queries[0] : '');
+  const conf = Number(j.lead_confidence);
+  const match = Number.isFinite(conf) ? Math.round(conf <= 1 ? conf * 100 : conf) : 0;
+  return {
+    id: `li-${j.id}`,
+    lead_kind: 'signal', // a post, not a tender: no deadline / value
+    type: feedLeadKind(j.job_type),
+    title: j.job_title || 'LinkedIn post',
+    ref: [j.employment_type, j.posted_date && `Posted ${j.posted_date}`].filter(Boolean).join(' · '),
+    buyer: j.company || '—',
+    location: j.location || '',
+    sourceName: 'LinkedIn',
+    keyword,
+    value: null,
+    due: null,
+    match,
+    reasons: ['LLM confidence that the post is a real lead'],
+    contactName: j.job_poster_name || '',
+    email: j.email_id || '',
+    phone: j.contact_number || '',
+    sourceUrl: j.job_url || '',
+  };
+}
+
+/** LinkedIn keyword runs (started from this page, newest first) and the leads of the
+ * latest LI_SAVED_RUNS of them, de-duplicated by post. */
+async function loadLinkedin() {
+  const res = await getLinkedinFeedResults();
+  const runs = (res.results || []).filter((r) => r.custom_queries);
+  const details = await Promise.all(
+    runs.slice(0, LI_SAVED_RUNS).map((r) => getLinkedinFeedResult(r.run_id).catch(() => null))
+  );
+  const seen = new Set();
+  const rows = [];
+  details.forEach((d) => {
+    (d?.jobs || []).forEach((j) => {
+      const key = j.job_url || j.id;
+      if (seen.has(key)) return;
+      seen.add(key);
+      rows.push(feedLeadRow(j, d.queries || [], d.mode));
+    });
+  });
+  return { runs, rows };
+}
+
+const uniq = (list) => [...new Set(list)];
+const joinMsg = (prev, msg) => (prev ? `${prev} ${msg}` : msg);
+/** Minutes:seconds for the LinkedIn run clock (those runs take minutes, not seconds). */
+const fmtClock = (ms) => {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+};
 
 /* ── FLIP (First, Last, Invert, Play) for the keyword pills ──────────────────
  * Call capture() right before a state change: it records where every pill is
@@ -91,15 +177,6 @@ function popStar(pill) {
   pill.querySelector('.rfpd-pill-burst')?.animate(
     [{ opacity: 0.7, transform: 'scale(.5)' }, { opacity: 0, transform: 'scale(1.9)' }],
     { duration: 480, easing: 'ease-out' }
-  );
-}
-
-function shakePill(pill) {
-  if (!pill || !canAnimate()) return;
-  pill.animate(
-    [{ transform: 'none' }, { transform: 'translateX(-5px)' }, { transform: 'translateX(4px)' },
-     { transform: 'translateX(-2px)' }, { transform: 'none' }],
-    { duration: 360 }
   );
 }
 
@@ -524,7 +601,6 @@ const CSS = `
   font-size:12.5px;font-weight:500;transform-origin:0 50%;
   transition:background-color .22s,border-color .22s,color .22s;}
 .rfpd-pill.is-on{background:#EFF6FF;border-color:#BFDBFE;color:${T.secondary};}
-.rfpd-pill.is-locked{background:${T.primary};border-color:${T.primary};color:#fff;padding-right:10px;}
 .rfpd-pill.is-new{z-index:5;}
 .rfpd-pill-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}
 .rfpd-pill-star,.rfpd-pill-x{display:grid;place-items:center;flex:none;border:0;padding:0;
@@ -532,15 +608,23 @@ const CSS = `
 .rfpd-pill-star{position:relative;width:20px;height:20px;}
 .rfpd-pill-star:hover{color:${T.primary};background:#DBEAFE;}
 .rfpd-pill.is-on .rfpd-pill-star{color:${T.primary};}
-.rfpd-pill.is-locked .rfpd-pill-star{color:#fff;cursor:default;}
-.rfpd-pill.is-locked .rfpd-pill-star:hover{background:rgba(255,255,255,.18);}
+/* no keyword starred yet: the empty stars pulse to show where to click */
+.rfpd-pills.needs-star .rfpd-pill:not(.is-on) .rfpd-pill-star{color:${T.primary};animation:rfpd-starcue 1.6s ease-in-out 3;}
+@keyframes rfpd-starcue{0%,100%{box-shadow:0 0 0 0 rgba(37,99,235,0);}50%{box-shadow:0 0 0 4px rgba(37,99,235,.2);}}
 .rfpd-pill-burst{position:absolute;inset:0;border-radius:50%;border:2px solid ${T.primary};opacity:0;pointer-events:none;}
 .rfpd-pill-x{width:17px;height:17px;}
 .rfpd-pill-x:hover{background:#DBEAFE;color:${T.secondary};}
-.rfpd-pill-req{font-size:10px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;opacity:.85;}
 .rfpd-kwnote{min-height:18px;margin-top:8px;font-size:12px;color:${T.muted};}
 .rfpd-kwnote.is-warn{color:#B45309;}
-@media (prefers-reduced-motion:reduce){.rfpd-pill{transition:none;}}
+@media (prefers-reduced-motion:reduce){.rfpd-pill{transition:none;}.rfpd-pill-star{animation:none !important;}}
+
+/* LinkedIn source: post-search mode picker under the Connections field */
+.rfpd-limode{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px;padding:10px 12px;
+  border:1px solid ${T.border};border-radius:9px;background:#F8FAFC;font-size:12.5px;color:${T.muted};}
+.rfpd-limode b{color:${T.text};font-weight:600;}
+.rfpd-limode select{height:30px;padding:0 8px;border:1px solid ${T.border};border-radius:7px;background:#fff;
+  color:${T.text};font-family:inherit;font-size:12.5px;}
+.rfpd-limode.is-warn{border-color:#FDE68A;background:#FFFBEB;color:#B45309;}
 
 /* connections */
 .rfpd-sel{position:relative;}
@@ -774,8 +858,12 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
     () => orderedKeywords.filter((k) => k.starred).map((k) => k.text),
     [orderedKeywords]
   );
-  const atKeywordCap = requiredKeywords.length >= MAX_KEYWORDS;
+  const atKeywordCap = keywords.length >= MAX_KEYWORDS;
+  const needsStar = keywords.length > 0 && requiredKeywords.length === 0;
   const captureFlip = useFlipList(pillListRef, pillExitRef, keywords);
+
+  /* app-wide single-flight flag: a LinkedIn run shares the harvest Chrome profile */
+  const { harvestRunning, setHarvestRunning } = useHarvestData();
 
   /* connections (GET /dynamic365/connections) */
   const [sourceGroups, setSourceGroups] = useState([]);
@@ -804,7 +892,16 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   // What the table shows: null = every saved lead; { keywords, sources } = what a search found.
   const [scope, setScope] = useState(null);
   const [runError, setRunError] = useState(null);
-  const [results, setResults] = useState([]);
+  const [d365Rows, setD365Rows] = useState([]); // RFP / tender / signal rows (dynamic365)
+  const [liRows, setLiRows] = useState([]); // LinkedIn post leads, mapped by feedLeadRow
+  const results = useMemo(() => [...d365Rows, ...liRows], [d365Rows, liRows]);
+  /* the LinkedIn post search being followed: { jobId, runId, keywords, mode, message,
+     combined, progress, startedAt } while it runs; liReport = how the last one ended */
+  const [liMode, setLiMode] = useState('search');
+  const [liRun, setLiRun] = useState(null);
+  const [liStall, setLiStall] = useState(false);
+  const [liReport, setLiReport] = useState(null);
+  const liStallWatch = useRef(makeStallWatch());
   const [sortBy, setSortBy] = useState('match'); // match | due
   const [fSources, setFSources] = useState([]);
   const [fKinds, setFKinds] = useState([]);
@@ -812,28 +909,68 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   const [fDue, setFDue] = useState('any');
   const [fContact, setFContact] = useState('any');
   const [openFacet, setOpenFacet] = useState(null);
-  const [elapsed, setElapsed] = useState(0);
-  const running = Boolean(run);
+  const [now, setNow] = useState(Date.now);
+  const running = Boolean(run); // RFP crawl
+  const liRunning = Boolean(liRun); // LinkedIn post search
+  const busy = running || liRunning;
+
+  // Latest values for the poll callbacks, which outlive a render.
+  const runningRef = useRef(running);
+  runningRef.current = running;
+  const liRunningRef = useRef(liRunning);
+  liRunningRef.current = liRunning;
+  const liRunRef = useRef(liRun);
+  liRunRef.current = liRun;
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+
+  /** A finished run's rows replace the table's view: from the landing list (no scope)
+   * the other source's saved rows are cleared unless its run is still going; an
+   * existing scope just gains the run's keywords / sources. */
+  const adoptScope = useCallback((found, otherRunning, clearOther) => {
+    if (!scopeRef.current && !otherRunning) clearOther([]);
+    setScope((prev) => (prev
+      ? { keywords: uniq([...prev.keywords, ...found.keywords]), sources: uniq([...prev.sources, ...found.sources]) }
+      : found));
+  }, []);
 
   /* ---- data loading ---- */
   const loadAll = useCallback(async () => {
     setLoadingRows(true);
     setLoadError(null);
     try {
-      const [groups, rows, runs] = await Promise.all([
+      const [groups, rows, runs, li, activeHarvest] = await Promise.all([
         getD365Connections(),
         getD365Requests(),
         listD365Runs().catch(() => []),
+        loadLinkedin().catch(() => ({ runs: [], rows: [] })),
+        getActiveRun().catch(() => null),
       ]);
-      setSourceGroups(groups);
-      setResults(rows);
+      setSourceGroups([...groups, LI_GROUP]);
+      setD365Rows(rows);
+      setLiRows(li.rows);
       if (!pickedRef.current) {
-        // only sites with a keyword search can be part of a search run
+        // only sites with a keyword search can be part of a search run; LinkedIn is
+        // opt-in (it holds the shared harvest browser for minutes)
         setSelected(groups.flatMap((g) => g.items).filter((s) => s.searchable).map((s) => s.id));
       }
       // Re-attach to a search still running on the server (page reload, another tab).
       const active = runs.find((r) => r.status === 'running');
       if (active) setRun(active);
+      const liActive = activeHarvest?.active && activeHarvest.job_id
+        && li.runs.find((r) => r.run_id === activeHarvest.run_id);
+      if (liActive) {
+        setLiRun((prev) => prev || {
+          jobId: activeHarvest.job_id,
+          runId: liActive.run_id,
+          keywords: liActive.queries || [],
+          mode: liActive.mode,
+          message: 'Following the LinkedIn search…',
+          combined: liActive.total_found || 0,
+          progress: 0,
+          startedAt: Date.parse(liActive.executed_at) || Date.now(),
+        });
+      }
     } catch (err) {
       setLoadError(err.message || 'Could not load RFP Discovery data.');
     } finally {
@@ -851,7 +988,12 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
     clearFilters();
     setLoadingRows(true);
     try {
-      setResults(await getD365Requests());
+      const [rows, li] = await Promise.all([
+        getD365Requests(),
+        loadLinkedin().catch(() => ({ rows: [] })),
+      ]);
+      setD365Rows(rows);
+      setLiRows(li.rows);
     } catch (err) {
       setLoadError(err.message || 'Could not load RFP Discovery data.');
     } finally {
@@ -892,8 +1034,8 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
         const found = r.keywords.length ? { keywords: r.keywords, sources: r.sources } : null;
         const rows = await getD365Requests(found || {});
         if (cancelled) return;
-        setScope(found);
-        setResults(rows);
+        if (found) adoptScope(found, liRunningRef.current, setLiRows);
+        setD365Rows(rows);
       } catch (err) {
         if (!cancelled) setRunError(err.message || 'Could not load the search results.');
       }
@@ -907,24 +1049,98 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [runId]);
+  }, [runId, adoptScope]);
 
-  /* run clock, from the server's start time so a re-attached run shows its real age */
-  const startedAt = run?.started_at;
+  /* ---- follow a LinkedIn post search (GET /harvest-status, the Source Runs poll) until
+     it ends, then show the leads it saved ---- */
+  const liJobId = liRun?.jobId;
   useEffect(() => {
-    if (!startedAt) return undefined;
-    const t0 = Date.parse(startedAt);
-    const tick = () => setElapsed(Math.max(0, Date.now() - t0));
-    tick();
-    const id = setInterval(tick, 200);
+    if (!liJobId) return undefined;
+    let cancelled = false;
+    liStallWatch.current.reset();
+
+    const finish = async (st, failMsg) => {
+      setLiStall(false);
+      setHarvestRunning(false);
+      if (failMsg) setRunError((prev) => joinMsg(prev, failMsg));
+      const runIdNow = st?.run_id || liRunRef.current?.runId;
+      let found = null;
+      if (runIdNow) {
+        try {
+          const res = await getLinkedinFeedResult(runIdNow);
+          const queries = res.queries || [];
+          found = { queries, rows: (res.jobs || []).map((j) => feedLeadRow(j, queries, res.mode)) };
+        } catch { /* no saved run row — only the report below */ }
+      }
+      if (cancelled) return;
+      if (found) {
+        adoptScope({ keywords: found.queries, sources: [LI_ID] }, runningRef.current, setD365Rows);
+        setLiRows(found.rows);
+      }
+      const t0 = liRunRef.current?.startedAt;
+      setLiReport({
+        status: st?.status || 'failed',
+        message: st?.message || '',
+        leads: found ? found.rows.length : 0,
+        ms: t0 ? Date.now() - t0 : 0,
+      });
+      setLiRun(null);
+    };
+
+    const cancel = pollHarvestJob(liJobId, {
+      stallWatch: liStallWatch.current,
+      onProgress: (st, stalled) => {
+        if (cancelled) return;
+        setLiRun((r) => r && {
+          ...r,
+          message: st.message || r.message,
+          combined: st.combined ?? r.combined,
+          progress: st.progress ?? r.progress,
+        });
+        setLiStall(stalled);
+      },
+      onDone: (st) => {
+        let msg = null;
+        if (st.status === 'action_required') {
+          msg = 'LinkedIn is not signed in — connect LinkedIn (Rule Engine), then run the search again.';
+        } else if (st.status === 'failed') {
+          msg = `The LinkedIn search failed: ${st.error || st.message || 'unknown error'}`;
+        }
+        finish(st, msg);
+      },
+      onError: (err) => {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 404) {
+          // the API restarted: the detached run died with it
+          finish(null, 'The LinkedIn search was interrupted because the API restarted. Run it again.');
+          return;
+        }
+        // The run may still be going — stop following but keep the harvest lock.
+        setRunError((prev) => joinMsg(prev, 'Lost contact with the backend while following the LinkedIn search. Reload the page to follow it again.'));
+        setLiStall(false);
+        setLiRun(null);
+      },
+    });
+    return () => {
+      cancelled = true;
+      cancel();
+    };
+  }, [liJobId, adoptScope, setHarvestRunning]);
+
+  /* run clocks: the RFP crawl from the server's start time (a re-attached run shows
+     its real age), the LinkedIn search from its start */
+  useEffect(() => {
+    if (!busy) return undefined;
+    setNow(Date.now());
+    const id = setInterval(() => setNow(Date.now()), 200);
     return () => clearInterval(id);
-  }, [startedAt]);
+  }, [busy]);
+  const elapsed = run?.started_at ? Math.max(0, now - Date.parse(run.started_at)) : 0;
+  const liElapsed = liRun?.startedAt ? Math.max(0, now - liRun.startedAt) : 0;
 
   /* ---- keyword helpers ---- */
-  const pillEl = (id) => pillListRef.current?.querySelector(`[data-flip-id="${id}"]`);
-
-  // Typed keywords are added as required (starred). Each one morphs out of the input
-  // from the spot where its text was typed.
+  // Typed keywords are added unstarred; the user stars the ones to require. Each one
+  // morphs out of the input from the spot where its text was typed.
   const addKeywords = (raw) => {
     const src = String(raw);
     const parts = [];
@@ -953,19 +1169,14 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
       const hit = next.find((k) => k.text.toLowerCase() === p.text.toLowerCase());
       if (hit) {
         dupes += 1;
-        if (hit.starred) {
-          pop.push(hit.id);
-        } else if (countStarred(next) < MAX_KEYWORDS) {
-          next = next.map((k) => (k.id === hit.id ? { ...k, starred: true } : k));
-          pop.push(hit.id);
-        } else capped = true;
+        pop.push(hit.id); // point at the pill that is already there
         continue;
       }
-      if (countStarred(next) >= MAX_KEYWORDS) {
+      if (next.length >= MAX_KEYWORDS) {
         capped = true;
         break;
       }
-      const kw = newKeyword(p.text, true);
+      const kw = newKeyword(p.text);
       next = [...next, kw];
       if (ir && cs) {
         const x = ctx ? ctx.measureText(src.slice(0, p.start)).width - (input.scrollLeft || 0) : 0;
@@ -983,33 +1194,33 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
     captureFlip({ enter, pop });
     setKeywords(next === keywords ? [...next] : next);
     setDraft('');
-    if (capped) setKwNote({ text: `You can require up to ${MAX_KEYWORDS} keywords per search.`, warn: true });
-    else if (dupes && !added) setKwNote({ text: 'That keyword is already in the list. It is marked required now.' });
-    else setKwNote(null);
+    if (capped) {
+      setKwNote({ text: `You can add up to ${MAX_KEYWORDS} keywords per search.`, warn: true });
+    } else if (dupes && !added) {
+      setKwNote({ text: 'That keyword is already in the list. Click its star to require it.' });
+    } else if (added && !next.some((k) => k.starred)) {
+      setKwNote({ text: 'Click the star on a keyword to mark it required. Only required keywords are searched.' });
+    } else {
+      setKwNote(null);
+    }
   };
 
   const removeKeyword = (id) => {
     captureFlip();
-    setKeywords((prev) => prev.filter((k) => k.id !== id || k.locked));
+    setKeywords((prev) => prev.filter((k) => k.id !== id));
     setKwNote(null);
   };
 
   const toggleStar = (id) => {
     const kw = keywords.find((k) => k.id === id);
     if (!kw) return;
-    if (kw.locked) {
-      shakePill(pillEl(id));
-      setKwNote({ text: `${kw.text} is always required for this search.`, warn: true });
-      return;
-    }
-    if (!kw.starred && atKeywordCap) {
-      shakePill(pillEl(id));
-      setKwNote({ text: `You can require up to ${MAX_KEYWORDS} keywords per search.`, warn: true });
-      return;
-    }
     captureFlip({ pop: kw.starred ? [] : [id] });
     setKeywords((prev) => prev.map((k) => (k.id === id ? { ...k, starred: !k.starred } : k)));
-    setKwNote(null);
+    setKwNote(
+      kw.starred
+        ? { text: `“${kw.text}” is no longer required and won't be searched.` }
+        : { text: `“${kw.text}” is required and will be searched.` }
+    );
   };
 
   const onKwKeyDown = (e) => {
@@ -1109,8 +1320,21 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
 
   /* ---- actions ---- */
   const unsearchable = allSources.filter((s) => !s.searchable).length;
-  const ready = requiredKeywords.length > 0 && selected.length > 0;
-  const keywordsAtDefault = keywords.length === 1;
+  const liPicked = selected.includes(LI_ID);
+  const d365Sources = selected.filter((id) => id !== LI_ID);
+  // LinkedIn drives the shared harvest browser: one harvest at a time, app-wide
+  const liBlocked = liPicked && harvestRunning && !liRunning;
+  const ready = requiredKeywords.length > 0 && selected.length > 0 && !liBlocked;
+  const keywordsAtDefault = keywords.length === 0;
+  // the one footer hint that explains a disabled Run search (most specific first)
+  let footWarn = null;
+  if (liBlocked) {
+    footWarn = { text: 'LinkedIn is busy: another harvest is running', title: 'LinkedIn posts share the harvest browser with the Rule Engine and Source Runs. Wait for that harvest to finish, or unselect LinkedIn posts.' };
+  } else if (needsStar) {
+    footWarn = { text: 'Star at least one keyword to search', title: 'Only required (starred) keywords are searched.' };
+  } else if (unsearchable > 0) {
+    footWarn = { text: `${unsearchable} source${unsearchable > 1 ? 's have' : ' has'} no keyword search`, title: "These sources are bot-protected or single fixed pages, so they can't be searched by keyword." };
+  }
 
   const reset = () => {
     captureFlip();
@@ -1121,34 +1345,73 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
     setQuery('');
   };
 
+  /** RFP crawl over the picked dynamic365 channels. */
+  const startRfpCrawl = async (payload) => {
+    try {
+      setRun(await startD365Run(payload));
+    } catch (err) {
+      // 409: one crawl at a time (one headless browser) — follow the one already going
+      const other = err.status === 409 ? err.body?.detail?.run : null;
+      if (other) {
+        setRun(other);
+        setRunError((prev) => joinMsg(prev, 'Another RFP search was already running, so its progress is shown instead. Run yours when it finishes.'));
+      } else {
+        setRunError((prev) => joinMsg(prev, err.message || 'Could not start the search.'));
+      }
+    }
+  };
+
+  /** LinkedIn post search for the keywords — the Source Runs "LinkedIn Feed" run. */
+  const startLinkedinSearch = async (kws) => {
+    setHarvestRunning(true);
+    setLiStall(false);
+    try {
+      const res = await runLinkedinFeedAgent(liMode, kws);
+      setLiRun({
+        jobId: res.job_id,
+        runId: res.run_id,
+        keywords: res.queries?.length ? res.queries : kws,
+        mode: res.mode,
+        message: 'Opening LinkedIn…',
+        combined: 0,
+        progress: 0,
+        startedAt: Date.now(),
+      });
+    } catch (err) {
+      // 409 = a harvest is already running elsewhere — keep the app-wide lock on
+      const conflict = err instanceof ApiError && err.status === 409;
+      setHarvestRunning(conflict);
+      setRunError((prev) => joinMsg(prev, conflict
+        ? 'LinkedIn was not searched: another harvest is already running (Rule Engine or Source Runs). Run it again when that one finishes.'
+        : `LinkedIn was not searched: ${err.message || 'could not reach the harvest backend.'}`));
+    }
+  };
+
   const runSearch = async () => {
-    if (!ready || running) return;
-    // only required (starred) keywords are searched; Dynamics 365 is always first
-    const payload = { keywords: requiredKeywords, sources: selected };
+    if (!ready || busy) return;
+    // only required (starred) keywords are searched
+    const kws = requiredKeywords;
 
     // hand off to the host router when one is wired up, otherwise run it here
     if (onSearch) {
-      const handled = onSearch(payload);
+      const handled = onSearch({ keywords: kws, sources: selected, linkedinMode: liPicked ? liMode : null });
       if (handled === true) return;
     }
 
     clearFilters();
     setOpen(false);
     setRunError(null);
-    setElapsed(0);
     setView('results');
-    try {
-      setRun(await startD365Run(payload));
-    } catch (err) {
-      // 409: one crawl at a time (one headless browser) — follow the one already going
-      const busy = err.status === 409 ? err.body?.detail?.run : null;
-      if (busy) {
-        setRun(busy);
-        setRunError('Another search was already running, so its progress is shown instead. Run yours when it finishes.');
-      } else {
-        setRunError(err.message || 'Could not start the search.');
-      }
-    }
+    // the table now shows what this search finds, as each part finishes
+    setScope({ keywords: kws, sources: selected });
+    setD365Rows([]);
+    setLiRows([]);
+    setLastRun(null);
+    setLiReport(null);
+    await Promise.all([
+      d365Sources.length ? startRfpCrawl({ keywords: kws, sources: d365Sources }) : null,
+      liPicked ? startLinkedinSearch(kws) : null,
+    ]);
   };
 
   /* "Add" opens the request form (Run search stays disabled while a run is going) */
@@ -1249,11 +1512,18 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
             <h1>RFP Discovery</h1>
             <p className="ha-sub">
               {running
-                ? `Running search across ${runChannels} connection${runChannels === 1 ? '' : 's'}…`
-                : `${results.length} business request${results.length === 1 ? '' : 's'} · ${allOpen} still open`}
+                ? `Running search across ${runChannels} connection${runChannels === 1 ? '' : 's'}${liRunning ? ' and LinkedIn' : ''}…`
+                : liRunning
+                  ? 'Searching LinkedIn posts…'
+                  : `${results.length} business request${results.length === 1 ? '' : 's'} · ${allOpen} still open`}
             </p>
           </div>
           <div className="ha-pagehead-actions">
+            {liRunning && (
+              // stops the LinkedIn run (the app's one harvest); it saves what it found
+              <StopHarvestButton harvestRunning={harvestRunning}
+                onStopped={() => setLiRun((r) => r && { ...r, message: 'Stop requested — saving the leads found so far…' })} />
+            )}
             {running && (
               <button type="button" className="ha-btn ha-btn-secondary" onClick={stopWatching}
                 title="The search keeps running on the server and saves its results; reload the page to follow it again."
@@ -1301,6 +1571,29 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
             </div>
           )}
 
+          {liRunning && (
+            <div className="rfpd-run" style={{ marginBottom: 0 }}>
+              <div className="rfpd-runtop">
+                <Loader2 className="rfpd-spin" size={15} strokeWidth={2.4} />
+                <span className="rfpd-runlabel">LinkedIn · {liRun.message || 'Starting…'}</span>
+                <span className="rfpd-clock">{fmtClock(liElapsed)}</span>
+              </div>
+              <div className="rfpd-bar">
+                <div className="rfpd-barfill" style={{ width: `${Math.min(95, Math.max(4, liRun.progress || 0))}%` }} />
+              </div>
+              <div className="rfpd-runmeta">
+                {liRun.combined || 0} lead{liRun.combined === 1 ? '' : 's'} saved so far
+                · {(liRun.keywords || []).join(', ') || 'configured search phrases'}
+                · {(FEED_MODES.find((m) => m.value === liRun.mode) || {}).label || 'LinkedIn'}
+              </div>
+              {liStall && (
+                <div className="rfpd-runmeta" style={{ color: '#B45309', display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <AlertCircle size={13} strokeWidth={2.2} /> {STALL_WARN_MSG}
+                </div>
+              )}
+            </div>
+          )}
+
           {loadError && (
             <div className="rfpd-alert">
               <AlertCircle size={15} strokeWidth={2.2} />
@@ -1308,7 +1601,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
               <button type="button" className="rfpd-fclear" onClick={loadAll}>Retry</button>
             </div>
           )}
-          {scope && !running && (
+          {scope && !busy && (
             <div className="rfpd-scope">
               <Search size={14} strokeWidth={2.4} />
               <span>
@@ -1370,8 +1663,8 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {(running || loadingRows) && [0, 1, 2].map((i) => <SkeletonTr key={i} cols={COLS} />)}
-                  {!running && !loadingRows && sorted.length === 0 && (
+                  {(busy || loadingRows) && [0, 1, 2].map((i) => <SkeletonTr key={i} cols={COLS} />)}
+                  {!busy && !loadingRows && sorted.length === 0 && (
                     <tr><td className="ha-td" colSpan={COLS} style={{ textAlign: 'center', padding: '56px 16px', color: T.muted }}>
                       <Inbox size={30} color={T.primary} style={{ opacity: 0.5 }} />
                       <div style={{ margin: '10px 0 4px', fontWeight: 600, color: T.text, fontSize: 15 }}>
@@ -1386,7 +1679,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                               No results on these sites for these keywords (see the run details below).{' '}
                               <button type="button" className="rfpd-fclear" onClick={showAll}>Show all saved leads</button>
                             </div>
-                          : <div style={{ fontSize: 13 }}>Click Add to search RFP sources by keyword.</div>}
+                          : <div style={{ fontSize: 13 }}>Click Add to search RFP sources and LinkedIn posts by keyword.</div>}
                     </td></tr>
                   )}
                   {sorted.map((row) => (
@@ -1437,6 +1730,14 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
               )}
             </div>
           )}
+          {!liRunning && liReport && (
+            <div style={{ fontSize: 12, color: T.muted }}>
+              LinkedIn post search: {liReport.message || liReport.status}
+              {' '}· {liReport.leads} lead{liReport.leads === 1 ? '' : 's'} shown
+              {liReport.ms ? ` · ${fmtClock(liReport.ms)}` : ''}.
+              {' '}All its runs are under Source Runs → LinkedIn Feed.
+            </div>
+          )}
         </div>
       </>
     );
@@ -1465,8 +1766,8 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
             <div className="rfpd-label">
               <Hash size={14} strokeWidth={2.2} />
               Keywords <span className="rfpd-req">*</span>
-              <span className="rfpd-count" title="Required keywords in this search">
-                {requiredKeywords.length}/{MAX_KEYWORDS}
+              <span className="rfpd-count" title="Required (starred) keywords · keywords added">
+                {requiredKeywords.length} required · {keywords.length}/{MAX_KEYWORDS}
               </span>
             </div>
             <p className="rfpd-hint">
@@ -1511,55 +1812,39 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
 
             <div className="rfpd-pillhead">
               <Star size={11} fill="currentColor" strokeWidth={0} />
-              <span>Starred keywords are required and get searched</span>
+              <span>Click a star to mark a keyword required</span>
               <span className="rfpd-pillhead-dot" />
-              <span>Click a star to require a suggestion</span>
+              <span>Only required keywords are searched</span>
             </div>
             <div className="rfpd-pillrail">
-              <div className="rfpd-pills" ref={pillListRef} role="list" aria-label="Keywords">
+              <div className={`rfpd-pills${needsStar ? ' needs-star' : ''}`} ref={pillListRef} role="list" aria-label="Keywords">
                 {orderedKeywords.map((kw) => (
                   <span
                     key={kw.id}
                     data-flip-id={kw.id}
                     role="listitem"
-                    className={`rfpd-pill${kw.locked ? ' is-locked' : kw.starred ? ' is-on' : ''}`}
+                    className={`rfpd-pill${kw.starred ? ' is-on' : ''}`}
                   >
                     <button
                       type="button"
                       className="rfpd-pill-star"
                       aria-pressed={kw.starred}
-                      aria-label={
-                        kw.locked
-                          ? `${kw.text} is always required`
-                          : kw.starred
-                            ? `Stop requiring ${kw.text}`
-                            : `Require ${kw.text}`
-                      }
-                      title={
-                        kw.locked
-                          ? 'Always required'
-                          : kw.starred
-                            ? 'Required · click to make it a suggestion'
-                            : 'Click to require this keyword'
-                      }
+                      aria-label={kw.starred ? `Stop requiring ${kw.text}` : `Require ${kw.text}`}
+                      title={kw.starred ? 'Required · click to stop searching it' : 'Click to require this keyword'}
                       onClick={() => toggleStar(kw.id)}
                     >
                       <Star size={13} strokeWidth={2} fill={kw.starred ? 'currentColor' : 'none'} />
                       <span className="rfpd-pill-burst" />
                     </button>
                     <span className="rfpd-pill-text">{kw.text}</span>
-                    {kw.locked ? (
-                      <span className="rfpd-pill-req">Required</span>
-                    ) : (
-                      <button
-                        type="button"
-                        className="rfpd-pill-x"
-                        aria-label={`Remove ${kw.text}`}
-                        onClick={() => removeKeyword(kw.id)}
-                      >
-                        <X size={11} strokeWidth={2.6} />
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="rfpd-pill-x"
+                      aria-label={`Remove ${kw.text}`}
+                      onClick={() => removeKeyword(kw.id)}
+                    >
+                      <X size={11} strokeWidth={2.6} />
+                    </button>
                   </span>
                 ))}
               </div>
@@ -1720,16 +2005,31 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                 })}
               </div>
             )}
+
+            {liPicked && (
+              <div className={`rfpd-limode${liBlocked ? ' is-warn' : ''}`}>
+                <span style={{ flex: '1 1 260px' }}>
+                  <b>LinkedIn posts</b> runs the LinkedIn Feed harvest (as in Source Runs) for each
+                  required keyword on the connected LinkedIn account. It takes several minutes and
+                  no other harvest can run alongside it.
+                  {liBlocked && ' Another harvest is running right now.'}
+                </span>
+                <select value={liMode} onChange={(e) => setLiMode(e.target.value)}
+                  disabled={liRunning} aria-label="Where to read LinkedIn posts">
+                  {LI_MODES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+                </select>
+              </div>
+            )}
           </section>
 
           </div>
 
           {/* ── actions ──────────────────────────────────────────────────── */}
           <div className="rfpd-foot">
-            {unsearchable > 0 && (
-              <span className="rfpd-warn" title="These sources are bot-protected or single fixed pages, so they can't be searched by keyword.">
+            {footWarn && (
+              <span className="rfpd-warn" title={footWarn.title}>
                 <AlertCircle size={14} strokeWidth={2.2} />
-                {unsearchable} source{unsearchable > 1 ? 's have' : ' has'} no keyword search
+                {footWarn.text}
               </span>
             )}
             <span className="rfpd-spacer" />
@@ -1750,11 +2050,11 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
             <button
               type="button"
               className="ha-btn ha-btn-primary"
-              style={{ height: 36, padding: '0 16px', opacity: !ready || running ? 0.55 : 1, cursor: !ready || running ? 'not-allowed' : 'pointer' }}
+              style={{ height: 36, padding: '0 16px', opacity: !ready || busy ? 0.55 : 1, cursor: !ready || busy ? 'not-allowed' : 'pointer' }}
               onClick={runSearch}
-              disabled={!ready || running}
+              disabled={!ready || busy}
             >
-              {running ? (
+              {busy ? (
                 <>
                   <Loader2 className="rfpd-spin" size={15} strokeWidth={2.4} />
                   Searching…
