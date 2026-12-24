@@ -130,6 +130,13 @@ _DATE_POSTED_VALUES = ("past-24h", "past-week", "past-month")
 # a mid-run crash keeps what was already extracted.
 _PERSIST_BATCH = 5
 
+# Staffing / recruitment firms are competitors and are dropped by default.
+# Set to False to KEEP a staffing firm whose company size is above 500 employees
+# (decided in _drop_staffing_companies, after company enrichment has filled the
+# size). A staffing firm whose size is still unknown or ≤ 500 is always dropped.
+_DROP_ALL_STAFFING_FIRMS = False
+_STAFFING_KEEP_MIN_EMPLOYEES = 501   # band lower bound ≥ 501 ⇔ "above 500"
+
 # Max chars of a single post's text handed to the LLM.
 _POST_TEXT_MAX_CHARS = 6_000
 
@@ -1599,8 +1606,11 @@ class LinkedInFeedAgent:
                 extracted = await self._call_llm(lambda t=text, r=raw: self._extract(t, r))
                 staffing_why = self._staffing_reason(extracted)
                 if staffing_why:
-                    rec["stage"] = "dropped_staffing_firm"
                     rec["staffing_signal"] = staffing_why
+                # Size isn't known yet here — when large staffing firms may be kept,
+                # defer the decision to _drop_staffing_companies (post-enrichment).
+                if staffing_why and _DROP_ALL_STAFFING_FIRMS:
+                    rec["stage"] = "dropped_staffing_firm"
                     diag.append(rec)
                     logger.info("linkedin_feed_post_dropped_staffing", idx=idx,
                                 urn=rec["urn"][:40], signal=staffing_why,
@@ -2344,18 +2354,36 @@ class LinkedInFeedAgent:
     @staticmethod
     def _drop_staffing_companies(leads: list[FeedLead]) -> list[FeedLead]:
         """Leads whose hiring company is NOT a staffing / recruitment firm, judged
-        again after company enrichment (industry, plus the name lists)."""
+        again after company enrichment (industry, plus the name lists). When
+        _DROP_ALL_STAFFING_FIRMS is False, a staffing firm above 500 employees is
+        kept instead (Stage 3 deferred those leads here, so the extraction LLM's
+        requester_type and the poster's company are re-checked too)."""
         from types import SimpleNamespace
 
+        from app.core.company_size import band_lower_bound
         from app.services.company_location_contact_service import is_staffing_company
 
         kept: list[FeedLead] = []
         for lead in leads:
             row = SimpleNamespace(company_industry=lead.company_industry)
-            if is_staffing_company({"company": lead.company}, row):
+            is_staffing = is_staffing_company({"company": lead.company}, row)
+            if not is_staffing and not _DROP_ALL_STAFFING_FIRMS:
+                is_staffing = lead.requester_type == "staffing_firm" or bool(
+                    lead.recruiter_company
+                    and is_staffing_company({"company": lead.recruiter_company})
+                )
+            if is_staffing:
+                size_floor = band_lower_bound(lead.company_size or "")
+                if (not _DROP_ALL_STAFFING_FIRMS and size_floor is not None
+                        and size_floor >= _STAFFING_KEEP_MIN_EMPLOYEES):
+                    logger.info("linkedin_feed_lead_kept_large_staffing",
+                                company=lead.company, size=lead.company_size,
+                                url=lead.post_url)
+                    kept.append(lead)
+                    continue
                 logger.info("linkedin_feed_lead_dropped_staffing_industry",
                             company=lead.company, industry=lead.company_industry,
-                            url=lead.post_url)
+                            size=lead.company_size, url=lead.post_url)
                 continue
             kept.append(lead)
         return kept
