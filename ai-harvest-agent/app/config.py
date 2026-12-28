@@ -196,7 +196,7 @@ class Settings(BaseSettings):
     # Also keep direct clients' / GCCs' own VENDOR ASKS (empanelling recruitment
     # agencies, a C2C/C2H requirement for vendors). Off = IT hiring posts only; vendor
     # asks are still classified and recorded in feed_diag.json as "dropped_vendor_ask".
-    # Staffing-firm posts are dropped either way and never stored.
+    # Staffing firms follow the company-size rule (LINKEDIN_FEED_KEEP_ALL).
     linkedin_feed_keep_vendor_asks:          bool = False
     linkedin_feed_search_date_posted:        str = "past-24h"   # past-24h | past-week | past-month | "" (any)
     linkedin_feed_search_max_scrolls:        int = 10
@@ -218,6 +218,21 @@ class Settings(BaseSettings):
     linkedin_feed_apollo_phone:               bool = True
     linkedin_feed_apollo_phone_max:           int = 10     # phone requests per feed run
     linkedin_feed_apollo_phone_min_employees: int = 501
+    # Keep every feed post: nothing is dropped. Every collected post is classified and
+    # extracted by the LLM and stored; one the pipeline would drop (LLM rejection,
+    # vendor ask, staffing firm ≤500 employees, empty extraction, no keywords) is
+    # stored with passed_filter=false ("Flagged" in the UI). Every row carries the
+    # LLM's decision in filter_reason, so an admin can check it, then assign or delete
+    # the lead. Posts the LLM never judged (call cap, LLM down) are stored with the
+    # post text / author / URL only. A staffing firm of unknown size is always kept
+    # flagged. False = drop those posts (reason only in feed_diag.json).
+    linkedin_feed_keep_all:                   bool = True
+    # Round-robin auto-assignment of LinkedIn Feed leads to Business Leads. Off = feed
+    # leads stay unassigned and admins get "Assign to Business Lead" on feed rows
+    # (POST /jobs/{id}/assign-to; scripts/assign_linkedin_feed_leads.py for a
+    # backlog); the sticky contact-owner rule still applies and Self-assign stays.
+    # Other sources follow JOB_AUTO_ASSIGN_ENABLED only.
+    linkedin_feed_round_robin_assign:         bool = False
 
     @property
     def linkedin_feed_search_query_list(self) -> list[str]:

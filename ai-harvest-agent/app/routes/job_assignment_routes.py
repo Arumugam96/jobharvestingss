@@ -6,6 +6,9 @@ Endpoints
 POST   /jobs/{id}/assign — claim the job for the current user (optional note);
                            409 if someone else already holds it
 DELETE /jobs/{id}/assign — release the job; the assignee or an admin may do this
+POST   /jobs/{id}/assign-to — admin: give a LinkedIn Feed lead to a Business Lead
+                           (while LINKEDIN_FEED_ROUND_ROBIN_ASSIGN is off)
+DELETE /jobs/{id}        — admin: delete a LinkedIn Feed lead after review
 GET    /jobs/assignment-reminders/summary — how many of my self-assigned jobs
                            reached N days (default 7) without a dismissed reminder
 POST   /jobs/assignment-reminders/dismiss — dismiss every reminder due now
@@ -20,10 +23,17 @@ from fastapi import APIRouter, Body, Depends, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.dependencies import get_current_user, get_db_session
+from app.core.dependencies import get_current_user, get_db_session, require_admin
 from app.models.auth import AuthenticatedUser
 from app.services.assignment_reminder_service import dismiss_due, due_summary
-from app.services.job_assignment_service import NOTE_MAX_LEN, assign_job, assignment_view, unassign_job
+from app.services.job_assignment_service import (
+    NOTE_MAX_LEN,
+    assign_job,
+    assign_job_to_business_lead,
+    assignment_view,
+    delete_feed_lead,
+    unassign_job,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -54,6 +64,60 @@ async def assign_job_to_me(
     job = await assign_job(db, job_id, current_user, body.note)
     logger.info("job_assigned", job_id=job_id, user=current_user.email)
     return {"job_id": job_id, "assigned_to": assignment_view(job)}
+
+
+class AssignToLeadRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255, description="The Business Lead's email.")
+    note: str = Field(default="", max_length=NOTE_MAX_LEN, description="Optional comment shown with the assignment.")
+
+
+@router.post(
+    "/jobs/{job_id}/assign-to",
+    status_code=status.HTTP_200_OK,
+    summary="Assign a LinkedIn Feed lead to a Business Lead (admins only)",
+    responses={
+        403: {"description": "Not an admin"},
+        404: {"description": "Job not found"},
+        409: {"description": "Feed round-robin is on (LINKEDIN_FEED_ROUND_ROBIN_ASSIGN=true)"},
+        422: {"description": "Not a LinkedIn Feed lead, or not an active Business Lead"},
+    },
+)
+async def assign_job_to_lead(
+    job_id: str,
+    body: AssignToLeadRequest,
+    current_user: AuthenticatedUser = Depends(require_admin),
+    db: AsyncSession = Depends(get_db_session),
+) -> dict:
+    """Give a LinkedIn Feed lead to one of its workspace's active Business Leads, with
+    an optional note. Admins may reassign a lead someone already holds. Returns
+    `{"job_id", "assigned_to"}` like POST /jobs/{id}/assign."""
+    job = await assign_job_to_business_lead(db, job_id, body.email, current_user, body.note)
+    logger.info("job_assigned_by_admin", job_id=job_id, admin=current_user.email,
+                lead=job.assigned_to_email)
+    return {"job_id": job_id, "assigned_to": assignment_view(job)}
+
+
+@router.delete(
+    "/jobs/{job_id}",
+    status_code=status.HTTP_200_OK,
+    summary="Delete a LinkedIn Feed lead (admins only)",
+    responses={
+        403: {"description": "Not an admin"},
+        404: {"description": "Job not found"},
+        422: {"description": "Not a LinkedIn Feed lead"},
+    },
+)
+async def delete_feed_lead_route(
+    job_id: str,
+    current_user: AuthenticatedUser = Depends(require_admin),
+    db: AsyncSession = Depends(get_db_session),
+) -> dict:
+    """Permanently delete a LinkedIn Feed lead after review (LINKEDIN_FEED_KEEP_ALL stores
+    every post, flagged ones included). Returns `{"job_id", "deleted": true, ...}`."""
+    out = await delete_feed_lead(db, job_id, current_user)
+    logger.info("feed_lead_deleted", job_id=job_id, admin=current_user.email,
+                company=out["company"], title=out["job_title"])
+    return out
 
 
 @router.delete(

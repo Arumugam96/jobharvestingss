@@ -182,6 +182,11 @@ def _job_matches_contact(job: dict, tokens: list[str]) -> bool:
     return any(checks.get(t, False) for t in tokens)
 
 
+def _q(value: Any) -> str:
+    """A query param's str value — a direct (non-HTTP) call gets the Query() default object."""
+    return value if isinstance(value, str) else ""
+
+
 def _apply_job_filters(jobs: list[dict], **f: Any) -> list[dict]:
     """Filter job dicts in memory with the same filters GET /jobs passes to the DB query.
 
@@ -206,8 +211,13 @@ def _apply_job_filters(jobs: list[dict], **f: Any) -> list[dict]:
     run_id        = (f.get("run_id")        or "")
     date_from     = f.get("date_from")
     date_to       = f.get("date_to")
+    review        = f.get("review")         or ""
 
     result = jobs
+    if review == "flagged":
+        result = [j for j in result if j.get("passed_filter") is False]
+    elif review == "qualified":
+        result = [j for j in result if j.get("passed_filter") is not False]
 
     if run_id:
         # The JSON file store isn't run-scoped (it only ever holds the latest
@@ -365,6 +375,7 @@ async def list_jobs(
     assigned_to_me: bool = Query(False,                   description="When true, return only jobs assigned to the authenticated user"),
     called:        str = Query("", pattern="^(|yes|contact|no)$", description="yes = jobs with a logged phone call of their own; contact = none of their own, but their contact (same number + company) was called on another job; no = neither (DB only)"),
     group:         str = Query("", pattern="^(|contact)$", description="contact (with called=no): one row per contact — its newest job, with `sibling_count` = the contact's other not-called jobs (DB only)"),
+    review:        str = Query("", pattern="^(|qualified|flagged)$", description="flagged = rows kept for a manual check (passed_filter=false, e.g. LinkedIn Feed staffing firms the size rule would drop); qualified = the rest"),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict:
     """
@@ -417,6 +428,7 @@ async def list_jobs(
             run_id        = run_id or None,
             date_from     = date_from or None,
             date_to       = date_to   or None,
+            review        = _q(review),
         )
         sorted_jobs = _apply_sort(filtered, sort_by, sort_order)
         return _paginate(sorted_jobs, page, page_size)
@@ -446,6 +458,7 @@ async def list_jobs(
             # A direct (non-HTTP) call gets the Query() default object, not a str.
             called        = called if isinstance(called, str) and called else None,
             group         = group if isinstance(group, str) and group else None,
+            review        = _q(review) or None,
             sort_by       = sort_by,
             sort_order    = sort_order,
             page          = page,
@@ -494,6 +507,7 @@ async def list_jobs(
             "assigned_to_me": assigned_to_me,
             "called":        called if isinstance(called, str) and called else None,
             "group":         group if isinstance(group, str) and group else None,
+            "review":        _q(review) or None,
         },
         "sort": {"by": sort_by, "order": sort_order},
         "jobs": page_items,
@@ -538,6 +552,7 @@ async def job_facets(
     date_to:       str = Query("",    description="Same as GET /jobs"),
     assigned_to_me: bool = Query(False, description="Same as GET /jobs"),
     called:        str = Query("", pattern="^(|yes|contact|no)$", description="Same as GET /jobs"),
+    review:        str = Query("", pattern="^(|qualified|flagged)$", description="Same as GET /jobs"),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict:
     """Distinct Company / Job title / POC filter values (global) and filter-aware stats.
@@ -571,6 +586,7 @@ async def job_facets(
         "work_mode": _s(work_mode) or None, "job_type": _s(job_type) or None,
         "run_id": _s(run_id) or None, "date_from": _s(date_from) or None,
         "date_to": _s(date_to) or None,
+        "review": _s(review) or None,
     }
 
     def _bucket_counts(jobs: list[dict]) -> dict[str, int]:

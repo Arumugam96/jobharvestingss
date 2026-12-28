@@ -17,13 +17,26 @@ capability / captive centre); the LLM decides keep vs drop and labels which:
     requirement for vendors or partners to fill.
 The two vendor asks are kept only with LINKEDIN_FEED_KEEP_VENDOR_ASKS=true (default
 off: IT hiring posts only; vendor asks are recorded as "dropped_vendor_ask").
-Dropped (reason recorded in feed_diag.json): staffing / recruitment /
-consulting firms in ANY form (a prime vendor passing on a client's requirement,
-a bench or hotlist), routine low-urgency hiring, job seekers, commentary and ads.
-A company is also dropped after enrichment when its industry turns out to be
-staffing & recruiting. Dropped posts are never written to the database (only to
-feed_diag.json); a lead dropped after enrichment is removed by the route's final
-replace_run_jobs reconcile.
+LINKEDIN_FEED_KEEP_ALL (default on) — nothing is dropped: every collected post is
+classified AND extracted by the LLM and stored. A post the pipeline would drop is
+stored "flagged" (passed_filter=false) with why in scraped_jobs.filter_reason, and
+every row carries the LLM's decision (keep/drop, category, confidence, urgency,
+reason) in filter_reason too, so an admin can check it, then assign or delete the
+lead. Posts the LLM never judged (call cap reached, LLM down, an error) are stored
+unprocessed with the post text, author and URL only — never invented details.
+
+With LINKEDIN_FEED_KEEP_ALL off, these are dropped (reason only in feed_diag.json):
+posts without vendor/hiring keywords, routine low-urgency hiring, job seekers,
+commentary and ads, staffing firms' bench / hotlist marketing, empty extractions.
+
+Staffing / recruitment firms (company-size rule, _drop_staffing_companies): a post
+by a staffing firm that otherwise passes every classifier gate is extracted and
+judged AFTER company enrichment has looked up its size —
+  • above 500 employees → kept as a normal lead;
+  • size unknown        → kept, flagged;
+  • 500 or fewer        → flagged with LINKEDIN_FEED_KEEP_ALL, else dropped.
+Leads whose fate depends on that rule are not saved incrementally; the route's
+final replace_run_jobs reconcile writes them, so a dropped one is never stored.
 
 Where it reads posts (the `mode` argument)
 ──────────────────────────────────────────
@@ -130,12 +143,19 @@ _DATE_POSTED_VALUES = ("past-24h", "past-week", "past-month")
 # a mid-run crash keeps what was already extracted.
 _PERSIST_BATCH = 5
 
-# Staffing / recruitment firms are competitors and are dropped by default.
-# Set to False to KEEP a staffing firm whose company size is above 500 employees
-# (decided in _drop_staffing_companies, after company enrichment has filled the
-# size). A staffing firm whose size is still unknown or ≤ 500 is always dropped.
+# Staffing / recruitment firms are competitors. True = drop every one (classifier
+# and extraction stages). False = KEEP a staffing firm whose company size is above
+# 500 employees (decided in _drop_staffing_companies, after company enrichment has
+# filled the size); one whose size is unknown is kept flagged for review, and one
+# with ≤ 500 employees is flagged (LINKEDIN_FEED_KEEP_ALL) or dropped.
 _DROP_ALL_STAFFING_FIRMS = False
 _STAFFING_KEEP_MIN_EMPLOYEES = 501   # band lower bound ≥ 501 ⇔ "above 500"
+
+# Why a post the LLM judged would have been dropped (review reason prefix).
+_DROP_LABELS = {
+    "classified_not_prospect": "LLM rejected the post",
+    "dropped_vendor_ask":      "vendor ask (LINKEDIN_FEED_KEEP_VENDOR_ASKS is off)",
+}
 
 # Max chars of a single post's text handed to the LLM.
 _POST_TEXT_MAX_CHARS = 6_000
@@ -337,7 +357,7 @@ class FeedLead:
     """One validated prospect-company lead extracted from a LinkedIn post."""
     # ── Opportunity ───────────────────────────────────────────────────────────
     job_title:        str = ""             # roles needed, or a generic opportunity label
-    company:          str = ""             # the hiring company (never a staffing firm)
+    company:          str = ""             # the hiring company (staffing firm only via the size rule)
     location:         str = ""
     salary:           str = ""             # rate / budget, only if stated
     employment_type:  str = ""             # engagement model: C2C, C2H, Contract, Empanelment…
@@ -381,6 +401,15 @@ class FeedLead:
     # client_in → "IN", else "unknown"). It decides the row's tenant in
     # app/services/feed_tenant_classifier.py; phone/location are only the fallback.
     market:          str = "unknown"
+    # Why this lead's company looks like a staffing / recruitment firm ("" = it
+    # doesn't): set in _process_posts, judged by _drop_staffing_companies.
+    staffing_signal: str = ""
+    # Set when the pipeline would drop the lead but it is kept for a manual check
+    # (LINKEDIN_FEED_KEEP_ALL) → passed_filter=false ("Flagged" in the UI).
+    review_reason:   str = ""
+    # The LLM classifier's decision in words ("LLM keep · urgent_direct_hiring ·
+    # confidence 0.90 · …: reason"); stored on every row in filter_reason.
+    llm_decision:    str = ""
 
     def to_scraped_job_dict(self) -> dict[str, Any]:
         """Map onto ScrapedJobORM's canonical dict shape (see
@@ -415,6 +444,10 @@ class FeedLead:
             "email_id":               self.recruiter_email or None,
             "contact_number":         self.recruiter_phone or None,
             "lead_confidence":        self.lead_confidence,
+            "passed_filter":          not self.review_reason,
+            # Review reason + the LLM's decision; VARCHAR(255) on Postgres.
+            "filter_reason":          " — ".join(
+                x for x in (self.review_reason, self.llm_decision) if x)[:255],
         }
 
 
@@ -890,6 +923,7 @@ class LinkedInFeedAgent:
         self._search_max_posts = int(s.linkedin_feed_search_max_posts_per_query)
         self._company_enrich   = bool(s.linkedin_feed_company_enrichment)
         self._company_page_max = max(0, int(s.linkedin_feed_company_page_max_visits))
+        self._keep_all         = bool(getattr(s, "linkedin_feed_keep_all", True))
 
         # Per-source collection counts ("feed", "search: <q>") for the diagnostic.
         self._source_counts: dict[str, int] = {}
@@ -1055,9 +1089,10 @@ class LinkedInFeedAgent:
                     error_type=type(exc).__name__, error=str(exc)[:300], exc_info=True,
                 )
 
-        # ── Phase 3b: drop companies the enrichment revealed as staffing firms ──
-        # (LinkedIn About page / Apollo industry "Staffing and Recruiting"). The
-        # route's final reconcile removes their incrementally-saved rows too.
+        # ── Phase 3b: company-size rule for staffing firms ─────────────────────
+        # Keep (>500 employees), flag for review (size unknown / ≤500 with
+        # LINKEDIN_FEED_KEEP_ALL) or drop. The route's final
+        # reconcile writes the result (flags included) and removes dropped rows.
         leads = self._drop_staffing_companies(leads)
 
         logger.info(
@@ -1512,6 +1547,7 @@ class LinkedInFeedAgent:
         classified_yes = 0
         stop_reason = ""
         last_idx = -1
+        llm_down = False  # LINKEDIN_FEED_KEEP_ALL: LLM aborted → store the rest unprocessed
 
         logger.info(
             "linkedin_feed_processing_start",
@@ -1541,7 +1577,8 @@ class LinkedInFeedAgent:
                 "stage":       "collected",
             }
 
-            if not _is_candidate(text):
+            keyword_match = _is_candidate(text)
+            if not keyword_match and not self._keep_all:
                 rec["stage"] = "filtered_out_not_candidate"
                 diag.append(rec)
                 logger.info(
@@ -1549,103 +1586,157 @@ class LinkedInFeedAgent:
                     author=rec["author"][:60], text_len=len(text), snippet=text[:120],
                 )
                 continue
-            candidates += 1
-            logger.info(
-                "linkedin_feed_post_candidate", idx=idx, urn=rec["urn"][:40],
-                author=rec["author"][:60], found_via=rec["found_via"], snippet=text[:120],
-            )
-
-            if self._llm_calls_made >= self._llm_max_calls:
-                logger.warning("linkedin_feed_llm_cap_reached", cap=self._llm_max_calls, idx=idx)
-                rec["stage"] = "skipped_llm_cap"
-                diag.append(rec)
-                stop_reason = "llm_cap"
-                break
-
-            try:
-                classification = await self._call_llm(lambda t=text, r=raw: self._classify(t, r))
-                cat = str(classification.get("category") or "unknown")
-                rec.update(
-                    category=cat,
-                    is_prospect=classification.get("is_prospect"),
-                    is_staffing_firm=classification.get("is_staffing_firm"),
-                    hiring_urgency=classification.get("hiring_urgency"),
-                    it_relevance=classification.get("it_relevance"),
-                    confidence=classification.get("confidence"),
-                    reason=classification.get("reason"),
-                )
-                cat_counts[cat] = cat_counts.get(cat, 0) + 1
-                keeper = self._is_keeper(classification)
+            if keyword_match:
+                candidates += 1
                 logger.info(
-                    "linkedin_feed_post_classified", idx=idx, urn=rec["urn"][:40],
-                    category=cat, keeper=keeper,
-                    is_prospect=classification.get("is_prospect"),
-                    is_staffing_firm=classification.get("is_staffing_firm"),
-                    hiring_urgency=classification.get("hiring_urgency"),
-                    it_relevance=classification.get("it_relevance"),
-                    confidence=classification.get("confidence"),
-                    reason=str(classification.get("reason") or "")[:200],
-                    empty_reply=not classification,
+                    "linkedin_feed_post_candidate", idx=idx, urn=rec["urn"][:40],
+                    author=rec["author"][:60], found_via=rec["found_via"], snippet=text[:120],
                 )
-                if not keeper:
-                    rec["stage"] = (
-                        "dropped_vendor_ask"
-                        if self._is_vendor_ask_off(classification)
-                        else "classified_not_prospect"
-                    )
-                    diag.append(rec)
-                    continue
-                classified_yes += 1
+            else:  # LINKEDIN_FEED_KEEP_ALL: the LLM judges it anyway
+                rec["keyword_match"] = False
+                logger.info("linkedin_feed_post_no_keywords_kept", idx=idx,
+                            urn=rec["urn"][:40], snippet=text[:120])
 
-                if self._llm_calls_made >= self._llm_max_calls:
-                    rec["stage"] = "skipped_llm_cap_before_extract"
+            if llm_down or self._llm_calls_made >= self._llm_max_calls:
+                if not self._keep_all:
+                    logger.warning("linkedin_feed_llm_cap_reached", cap=self._llm_max_calls, idx=idx)
+                    rec["stage"] = "skipped_llm_cap"
                     diag.append(rec)
                     stop_reason = "llm_cap"
                     break
+                why = ("LLM unavailable" if llm_down
+                       else f"LLM call cap ({self._llm_max_calls}) reached")
+                lead = self._raw_lead(raw, text, f"Not classified: {why}", keyword_match)
+                rec["stage"] = "stored_unclassified"
+            else:
+                try:
+                    classification = await self._call_llm(lambda t=text, r=raw: self._classify(t, r))
+                    cat = str(classification.get("category") or "unknown")
+                    rec.update(
+                        category=cat,
+                        is_prospect=classification.get("is_prospect"),
+                        is_staffing_firm=classification.get("is_staffing_firm"),
+                        hiring_urgency=classification.get("hiring_urgency"),
+                        it_relevance=classification.get("it_relevance"),
+                        confidence=classification.get("confidence"),
+                        reason=classification.get("reason"),
+                    )
+                    cat_counts[cat] = cat_counts.get(cat, 0) + 1
+                    keeper = self._is_keeper(classification)
+                    # A staffing firm's post that passes every other gate goes on to
+                    # extraction; the company-size rule decides it after enrichment.
+                    deferred = not keeper and self._is_deferred_staffing(classification)
+                    logger.info(
+                        "linkedin_feed_post_classified", idx=idx, urn=rec["urn"][:40],
+                        category=cat, keeper=keeper, deferred_staffing=deferred,
+                        is_prospect=classification.get("is_prospect"),
+                        is_staffing_firm=classification.get("is_staffing_firm"),
+                        hiring_urgency=classification.get("hiring_urgency"),
+                        it_relevance=classification.get("it_relevance"),
+                        confidence=classification.get("confidence"),
+                        reason=str(classification.get("reason") or "")[:200],
+                        empty_reply=not classification,
+                    )
+                    rejected = not keeper and not deferred
+                    drop_stage = ""
+                    if rejected:
+                        drop_stage = (
+                            "dropped_vendor_ask"
+                            if self._is_vendor_ask_off(classification)
+                            else "classified_not_prospect"
+                        )
+                        if not self._keep_all:
+                            rec["stage"] = drop_stage
+                            diag.append(rec)
+                            continue
+                    else:
+                        classified_yes += 1
+                    decision = self._llm_decision(classification, not rejected, keyword_match)
 
-                extracted = await self._call_llm(lambda t=text, r=raw: self._extract(t, r))
-                staffing_why = self._staffing_reason(extracted)
-                if staffing_why:
-                    rec["staffing_signal"] = staffing_why
-                # Size isn't known yet here — when large staffing firms may be kept,
-                # defer the decision to _drop_staffing_companies (post-enrichment).
-                if staffing_why and _DROP_ALL_STAFFING_FIRMS:
-                    rec["stage"] = "dropped_staffing_firm"
-                    diag.append(rec)
-                    logger.info("linkedin_feed_post_dropped_staffing", idx=idx,
-                                urn=rec["urn"][:40], signal=staffing_why,
-                                company=str(extracted.get("hiring_company") or "")[:80])
-                    continue
-                lead = self._finalize(raw, text, classification, extracted)
-                if lead is None:
-                    rec["stage"] = "dropped_empty_extraction"
-                    diag.append(rec)
-                    continue
-                rec["stage"] = "lead"
-                rec["lead_confidence"] = lead.lead_confidence
-            except LLMUnavailableError as exc:
-                rec["stage"] = "llm_error"
-                rec["error"] = str(exc)[:300]
-                diag.append(rec)
-                if self._llm_failure_streak >= _LLM_FAILURE_STREAK_ABORT:
-                    logger.error("linkedin_feed_llm_unavailable", error=str(exc), processed=idx)
-                    stop_reason = "llm_unavailable"
-                    break
-                logger.warning("linkedin_feed_post_llm_error", idx=idx, error=str(exc))
-                continue
-            except Exception as exc:
-                # One bad post must never abort the whole harvest.
-                logger.warning(
-                    "linkedin_feed_post_failed", idx=idx, urn=rec["urn"][:40],
-                    error_type=type(exc).__name__, error=str(exc), exc_info=True,
-                )
-                rec["stage"] = "error"
-                rec["error"] = str(exc)[:300]
-                diag.append(rec)
-                continue
+                    if self._llm_calls_made >= self._llm_max_calls:
+                        if not self._keep_all:
+                            rec["stage"] = "skipped_llm_cap_before_extract"
+                            diag.append(rec)
+                            stop_reason = "llm_cap"
+                            break
+                        lead = self._raw_lead(raw, text, "Not extracted: LLM call cap reached",
+                                              keyword_match, decision)
+                        rec["stage"] = "stored_unextracted"
+                    else:
+                        extracted = await self._call_llm(lambda t=text, r=raw: self._extract(t, r))
+                        staffing_why = self._staffing_reason(extracted)
+                        if not staffing_why and deferred:
+                            staffing_why = "classifier"
+                        if staffing_why:
+                            rec["staffing_signal"] = staffing_why
+                        drop_staffing = bool(staffing_why and _DROP_ALL_STAFFING_FIRMS)
+                        if drop_staffing and not self._keep_all and not rejected:
+                            rec["stage"] = "dropped_staffing_firm"
+                            diag.append(rec)
+                            logger.info("linkedin_feed_post_dropped_staffing", idx=idx,
+                                        urn=rec["urn"][:40], signal=staffing_why,
+                                        company=str(extracted.get("hiring_company") or "")[:80])
+                            continue
+                        lead = self._finalize(raw, text, classification, extracted)
+                        if lead is None:
+                            if not self._keep_all:
+                                rec["stage"] = "dropped_empty_extraction"
+                                diag.append(rec)
+                                continue
+                            lead = self._raw_lead(raw, text, "LLM extraction returned nothing",
+                                                  keyword_match, decision)
+                            rec["stage"] = "stored_empty_extraction"
+                        else:
+                            lead.llm_decision = decision
+                            if rejected:  # LINKEDIN_FEED_KEEP_ALL
+                                lead.review_reason = f"Would be dropped: {_DROP_LABELS[drop_stage]}"
+                                rec["stage"] = f"stored_{drop_stage}"
+                            elif drop_staffing:  # LINKEDIN_FEED_KEEP_ALL
+                                lead.review_reason = "Would be dropped: staffing firm"
+                                rec["stage"] = "stored_dropped_staffing_firm"
+                            else:
+                                lead.staffing_signal = staffing_why
+                                rec["stage"] = "lead_pending_size_check" if staffing_why else "lead"
+                    rec["lead_confidence"] = lead.lead_confidence
+                except LLMUnavailableError as exc:
+                    rec["stage"] = "llm_error"
+                    rec["error"] = str(exc)[:300]
+                    if self._llm_failure_streak >= _LLM_FAILURE_STREAK_ABORT:
+                        logger.error("linkedin_feed_llm_unavailable", error=str(exc), processed=idx)
+                        if not self._keep_all:
+                            diag.append(rec)
+                            stop_reason = "llm_unavailable"
+                            break
+                        llm_down = True  # the rest are stored unprocessed
+                    else:
+                        logger.warning("linkedin_feed_post_llm_error", idx=idx, error=str(exc))
+                    if not self._keep_all:
+                        diag.append(rec)
+                        continue
+                    lead = self._raw_lead(raw, text, f"Not classified: LLM error ({str(exc)[:80]})",
+                                          keyword_match)
+                    rec["stage"] = "stored_llm_error"
+                except Exception as exc:
+                    # One bad post must never abort the whole harvest.
+                    logger.warning(
+                        "linkedin_feed_post_failed", idx=idx, urn=rec["urn"][:40],
+                        error_type=type(exc).__name__, error=str(exc), exc_info=True,
+                    )
+                    rec["stage"] = "error"
+                    rec["error"] = str(exc)[:300]
+                    if not self._keep_all:
+                        diag.append(rec)
+                        continue
+                    lead = self._raw_lead(raw, text, f"Processing error ({type(exc).__name__})",
+                                          keyword_match)
+                    rec["stage"] = "stored_error"
 
             diag.append(rec)
             leads.append(lead)
+            if lead.staffing_signal:
+                # Kept, flagged or dropped by the size rule after enrichment — saved by
+                # the route's final reconcile only, so a dropped one is never stored.
+                continue
             pending.append(lead)
             if on_batch and len(pending) >= _PERSIST_BATCH:
                 await self._flush(pending, on_batch, on_status, len(leads))
@@ -1761,6 +1852,93 @@ class LinkedInFeedAgent:
         """A vendor ask (empanelment / vendor requirement) while LINKEDIN_FEED_KEEP_VENDOR_ASKS
         is off — dropped, and recorded as such in feed_diag.json."""
         return not self._keep_vendor_asks and c.get("category") in _VENDOR_ASK_CATEGORIES
+
+    @staticmethod
+    def _llm_decision(c: dict, kept: bool, keyword_match: bool = True) -> str:
+        """The classifier's decision in words, stored on every row (filter_reason):
+        "LLM keep|drop · <category> · confidence 0.90 · urgency high · …: <reason>"."""
+        if not c:
+            return "LLM drop · no answer from the classifier"
+        try:
+            conf = float(c.get("confidence", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            conf = 0.0
+        parts = [f"LLM {'keep' if kept else 'drop'}", str(c.get("category") or "unknown"),
+                 f"confidence {conf:.2f}"]
+        urgency = str(c.get("hiring_urgency") or "").strip().lower()
+        if urgency:
+            parts.append(f"urgency {urgency}")
+        if c.get("is_staffing_firm"):
+            parts.append("staffing firm")
+        if not c.get("it_relevance"):
+            parts.append("not IT")
+        if not keyword_match:
+            parts.append("no vendor/hiring keywords")
+        text = " · ".join(parts)
+        reason = _clean(str(c.get("reason") or ""))[:140]
+        return f"{text}: {reason}" if reason else text
+
+    def _raw_lead(
+        self, raw: dict, text: str, why: str, keyword_match: bool = True, decision: str = "",
+    ) -> FeedLead:
+        """A flagged lead for a post the LLM didn't (fully) process, kept by
+        LINKEDIN_FEED_KEEP_ALL: only what the page itself shows — the post text, its
+        author and URL — never extracted or guessed company / contact details."""
+        if not keyword_match:
+            why = f"{why} · no vendor/hiring keywords"
+        profile_url = (raw.get("author_profile_url") or "").split("?")[0].strip()
+        if profile_url and "/in/" not in profile_url.lower():
+            profile_url = ""  # company/school link, not a person's profile
+        post_text = (str(raw.get("text") or "").strip() or text)[:_POST_TEXT_MAX_CHARS]
+        lead = FeedLead(
+            job_title=("LinkedIn post (not extracted)" if decision
+                       else "LinkedIn post (not processed by the LLM)"),
+            recruiter_name=_clean(raw.get("author_name", "")),
+            recruiter_title=_clean(raw.get("author_headline", "")),
+            recruiter_profile_url=profile_url,
+            description=text[:20_000],
+            description_html=_build_description_html(
+                summary="", details=[], skills=[],
+                post_html=str(raw.get("text_html") or ""), post_text=post_text,
+            ),
+            posted_date=_date_from_urn(str(raw.get("urn") or ""), self._harvest_started_at) or "",
+            domain="",
+            post_url=self._permalink(raw.get("urn", "")),
+            post_urn=str(raw.get("urn") or ""),
+            is_repost=bool(raw.get("is_repost")),
+            is_promoted=bool(raw.get("is_promoted")),
+            found_via=list(raw.get("found_via") or []),
+        )
+        lead.review_reason = why
+        lead.llm_decision = decision
+        logger.info("linkedin_feed_post_stored_unprocessed", urn=lead.post_urn[:40], why=why)
+        return lead
+
+    def _is_deferred_staffing(self, c: dict) -> bool:
+        """A post the classifier marks as a staffing firm's that would otherwise be a
+        keeper: passed on to extraction so the company-size rule
+        (_drop_staffing_companies) can judge it once the size is known. Never when
+        _DROP_ALL_STAFFING_FIRMS. is_prospect is ignored (the prompt reserves it for
+        direct employers); the category must be a keeper one or "staffing_firm_post"
+        (the firm's own / its client's requirement), so bench / hotlist marketing,
+        job seekers and the rest stay dropped. IT relevance, the urgency rule, the
+        vendor-ask switch and the confidence gate apply exactly as in _is_keeper."""
+        cat = c.get("category")
+        if _DROP_ALL_STAFFING_FIRMS or self._is_vendor_ask_off(c):
+            return False
+        if not (c.get("is_staffing_firm") or cat == "staffing_firm_post"):
+            return False
+        try:
+            conf = float(c.get("confidence", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            conf = 0.0
+        urgency = str(c.get("hiring_urgency") or "").strip().lower()
+        return bool(
+            (cat in _KEEPER_CATEGORIES or cat == "staffing_firm_post")
+            and c.get("it_relevance")
+            and (cat in _VENDOR_ASK_CATEGORIES or urgency == "high")
+            and conf >= self._min_confidence
+        )
 
     def _is_keeper(self, c: dict) -> bool:
         """Accept only an IT prospect company above the confidence gate: never a
@@ -2351,13 +2529,20 @@ class LinkedInFeedAgent:
 
     # ── Stage 5: staffing-industry check ────────────────────────────────────────
 
-    @staticmethod
-    def _drop_staffing_companies(leads: list[FeedLead]) -> list[FeedLead]:
-        """Leads whose hiring company is NOT a staffing / recruitment firm, judged
-        again after company enrichment (industry, plus the name lists). When
-        _DROP_ALL_STAFFING_FIRMS is False, a staffing firm above 500 employees is
-        kept instead (Stage 3 deferred those leads here, so the extraction LLM's
-        requester_type and the poster's company are re-checked too)."""
+    def _drop_staffing_companies(self, leads: list[FeedLead]) -> list[FeedLead]:
+        """Apply the company-size rule to staffing / recruitment firms, after company
+        enrichment has filled the sizes. A lead counts as a staffing firm when the
+        industry / name lists say so, or (unless _DROP_ALL_STAFFING_FIRMS) when the
+        extraction LLM's requester_type, the poster's company or the classifier did
+        (lead.staffing_signal). Non-staffing leads pass through untouched.
+
+        For a staffing firm:
+          • band starts above 500 employees → kept as a normal lead;
+          • size unknown → kept with review_reason (flagged, passed_filter=false);
+          • 500 or fewer → flagged when LINKEDIN_FEED_KEEP_ALL is on, else dropped.
+        With _DROP_ALL_STAFFING_FIRMS every staffing firm is flagged (keep-all on) or
+        dropped, whatever its size. A lead already flagged earlier (LLM rejection,
+        unprocessed post) is kept as it is."""
         from types import SimpleNamespace
 
         from app.core.company_size import band_lower_bound
@@ -2365,28 +2550,62 @@ class LinkedInFeedAgent:
 
         kept: list[FeedLead] = []
         for lead in leads:
-            row = SimpleNamespace(company_industry=lead.company_industry)
-            is_staffing = is_staffing_company({"company": lead.company}, row)
-            if not is_staffing and not _DROP_ALL_STAFFING_FIRMS:
-                is_staffing = lead.requester_type == "staffing_firm" or bool(
-                    lead.recruiter_company
-                    and is_staffing_company({"company": lead.recruiter_company})
-                )
-            if is_staffing:
-                size_floor = band_lower_bound(lead.company_size or "")
-                if (not _DROP_ALL_STAFFING_FIRMS and size_floor is not None
-                        and size_floor >= _STAFFING_KEEP_MIN_EMPLOYEES):
-                    logger.info("linkedin_feed_lead_kept_large_staffing",
-                                company=lead.company, size=lead.company_size,
-                                url=lead.post_url)
-                    kept.append(lead)
-                    continue
-                logger.info("linkedin_feed_lead_dropped_staffing_industry",
-                            company=lead.company, industry=lead.company_industry,
-                            size=lead.company_size, url=lead.post_url)
+            if lead.review_reason:  # already flagged (LINKEDIN_FEED_KEEP_ALL)
+                kept.append(lead)
                 continue
-            kept.append(lead)
+            why = self._staffing_evidence(lead, is_staffing_company, SimpleNamespace)
+            if not why:
+                kept.append(lead)
+                continue
+            size = (lead.company_size or "").strip()
+            size_floor = band_lower_bound(size)
+            if size_floor is None:
+                lead.review_reason = (
+                    f"Staffing firm ({why}), company size unknown — check before use"
+                )
+                logger.info("linkedin_feed_lead_flagged_staffing_unknown_size",
+                            company=lead.company, signal=why, url=lead.post_url)
+                kept.append(lead)
+                continue
+            if not _DROP_ALL_STAFFING_FIRMS and size_floor >= _STAFFING_KEEP_MIN_EMPLOYEES:
+                logger.info("linkedin_feed_lead_kept_large_staffing",
+                            company=lead.company, size=size, signal=why, url=lead.post_url)
+                kept.append(lead)
+                continue
+            limit = ("staffing firms are dropped at any size" if _DROP_ALL_STAFFING_FIRMS
+                     else f"{_STAFFING_KEEP_MIN_EMPLOYEES - 1} or fewer employees")
+            if self._keep_all:
+                lead.review_reason = f"Would be dropped: staffing firm ({why}), {size} ({limit})"
+                logger.info("linkedin_feed_lead_flagged_staffing",
+                            company=lead.company, size=size, signal=why, url=lead.post_url)
+                kept.append(lead)
+                continue
+            logger.info("linkedin_feed_lead_dropped_staffing_industry",
+                        company=lead.company, industry=lead.company_industry,
+                        size=size, signal=why, url=lead.post_url)
         return kept
+
+    @staticmethod
+    def _staffing_evidence(lead: FeedLead, is_staffing_company, namespace) -> str:
+        """Why ``lead``'s company counts as a staffing firm, in words for the review
+        reason ("" = it doesn't)."""
+        industry = (lead.company_industry or "").strip()
+        if is_staffing_company({"company": lead.company}, namespace(company_industry=industry)):
+            return f"industry: {industry}" if industry else "company name"
+        if _DROP_ALL_STAFFING_FIRMS:
+            return ""
+        if lead.requester_type == "staffing_firm":
+            return "post reads as a staffing firm"
+        if lead.recruiter_company and is_staffing_company({"company": lead.recruiter_company}):
+            return f"poster works at {lead.recruiter_company[:60]}"
+        signal = lead.staffing_signal or ""
+        if signal == "classifier":
+            return "classifier"
+        if signal.startswith("name_match"):
+            return "company name"
+        if signal:
+            return "post reads as a staffing firm"
+        return ""
 
     @staticmethod
     def _permalink(urn: str) -> str:

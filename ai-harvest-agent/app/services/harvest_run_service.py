@@ -239,6 +239,7 @@ def _job_filter_conditions(
     run_id:        str | None = None,
     assigned_to_email: str | None = None,
     called:        str | None = None,
+    review:        str | None = None,
 ) -> tuple[list[Any], bool]:
     """WHERE predicates for GET /jobs' filters over ScrapedJobORM — shared by
     list_scraped_jobs (the page) and job_facets (its stats), so the stats always
@@ -249,8 +250,14 @@ def _job_filter_conditions(
     ``called`` = "yes" keeps jobs with a logged call of their own (job_called_expr);
     "contact" those without one whose contact was called on another job
     (job_contact_called_expr); "no" those with a phone number and neither
-    (job_not_called_conds)."""
+    (job_not_called_conds). ``review`` = "flagged" keeps rows flagged for a manual
+    check (passed_filter false, e.g. LinkedIn Feed staffing firms the size rule
+    would drop); "qualified" the rest."""
     conds: list[Any] = []
+    if review == "flagged":
+        conds.append(ScrapedJobORM.passed_filter.is_(False))
+    elif review == "qualified":
+        conds.append(ScrapedJobORM.passed_filter.isnot(False))
     if called == "yes":
         conds.append(job_called_expr())
     elif called == "contact":
@@ -1220,6 +1227,7 @@ class HarvestRunService:
         assigned_to_email: str | None = None,
         called:        str | None = None,
         group:         str | None = None,
+        review:        str | None = None,
         sort_by:       str = "posted_date",
         sort_order:    str = "desc",
         page:          int = 1,
@@ -1249,7 +1257,7 @@ class HarvestRunService:
             hiring_entity=hiring_entity, verification_status=verification_status,
             work_mode=work_mode, job_type=job_type, date_from=date_from,
             date_to=date_to, run_id=run_id, assigned_to_email=assigned_to_email,
-            called=called,
+            called=called, review=review,
         )
         grouped = called == "no" and group == "contact"
         stmt = select(ScrapedJobORM)

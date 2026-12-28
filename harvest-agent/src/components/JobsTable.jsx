@@ -10,8 +10,8 @@ import PhoneVerifyModal, {
   PhoneVerifyStyles, PhoneVerifyButton, PhoneVerifyBadge, PhoneFlagTag, phoneBlocked, callFromView,
   callForPhone, outcomeDetailText,
 } from "./PhoneVerify";
-import AssignJobModal, { AssignJobStyles, AssignCell, useCurrentUserEmail, isAssignedToOther } from "./AssignJob";
-import { getOutreachStatus, getPhoneVerifications, logPhoneCall, getPhoneCallLog, getLatestJobComments, unassignJob, deletePhoneCallLog } from "../api";
+import AssignJobModal, { AssignJobStyles, AssignCell, AssignToLeadModal, useCurrentUserEmail, isAssignedToOther } from "./AssignJob";
+import { getOutreachStatus, getPhoneVerifications, logPhoneCall, getPhoneCallLog, getLatestJobComments, unassignJob, deletePhoneCallLog, deleteFeedLead } from "../api";
 import JobCommentModal, { JobCommentStyles, WorkspaceCommentCell, pickWorkspaceComment } from "./JobComments";
 import { ContactedBadge, hasEarlierCalls, callLabel, callTone, shortDate } from "./ContactHistory";import { C } from "../theme";
 import { isPlainLeftClick } from "../lib/openLink";
@@ -19,6 +19,7 @@ import { useTenant } from "../TenantContext";
 import {
   WhatsAppIcon, LinkedInIcon, SourceChip, SortHeader, PlainHeader,
   Select, SearchableSelect, MultiSelect, ContactActionBtn, DualContact, CompanySizeCell, PocCell,
+  FilterStatusBadge,
 } from "./ui";
 import { mapJobToDetail, jobContact, phoneKey, sortSources, SOURCE_ORDER } from "../lib/jobsData";
 import { CONTACT_FILTER_OPTIONS, CLIENT_CONTACT_FILTER_OPTIONS, jobMatchesContact } from "../lib/contactFilter";
@@ -119,6 +120,32 @@ const JOB_TYPE_FILTER_OPTIONS = [
   { value: "contract", label: "Contractual" },
   { value: "not_specified", label: "Not specified" },
 ];
+
+// Review status: "flagged" = rows kept for a manual check (passed_filter=false —
+// e.g. LinkedIn Feed staffing firms the company-size rule would drop).
+const REVIEW_FILTER_OPTIONS = [
+  { value: "all", label: "All" },
+  { value: "qualified", label: "Qualified" },
+  { value: "flagged", label: "Flagged for review" },
+];
+
+const FEED_SOURCE = "LinkedIn Feed";
+
+// Amber "Flagged" pill (reason on hover) plus a one-line reason, under the size.
+function FlaggedNote({ job }) {
+  if (job.passedFilter !== false) return null;
+  return (
+    <div style={{ marginTop: 4, display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 2, maxWidth: 170 }}>
+      <FilterStatusBadge passed={false} reason={job.filterReason} />
+      {job.filterReason && (
+        <span title={job.filterReason}
+          style={{ fontSize: 11, color: "#B45309", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          {job.filterReason.replace(/^Would be dropped:\s*/i, "")}
+        </span>
+      )}
+    </div>
+  );
+}
 
 /**
  * Shared jobs table used by both the Harvested Jobs page (JobsPage) and the
@@ -226,8 +253,9 @@ export default function JobsTable({
           country: searchParams.get("country") || "all",
           companyCountry: searchParams.get("companyCountry") || "all",
           jobType: searchParams.get("jobType") || "all",
+          review: searchParams.get("review") || "all",
         }
-      : { source: lockedSource || "all", company: "all", contact: [], job: "all", poc: "all", size: "all", country: "all", companyCountry: "all", jobType: "all" }
+      : { source: lockedSource || "all", company: "all", contact: [], job: "all", poc: "all", size: "all", country: "all", companyCountry: "all", jobType: "all", review: "all" }
   );
   const [query, setQuery] = useState(() => (urlState ? searchParams.get("q") || "" : ""));
   const [sort, setSort] = useState(() =>
@@ -297,8 +325,27 @@ export default function JobsTable({
   // "Assign to me": the logged-in user, the open modal, and assignments changed
   // in this session (overlaid on the server's row.assignedTo until the next fetch).
   const myEmail = useCurrentUserEmail();
-  const { isAdmin, canViewPhoneLogs } = useTenant();
+  const { isAdmin, canViewPhoneLogs, features } = useTenant();
   const [assignModalJob, setAssignModalJob] = useState(null);
+  // Admin "Assign to BL" on LinkedIn Feed rows — on while feed round-robin is off
+  // (/auth/me tenant.features.feedAdminAssign; the endpoint enforces it too).
+  const feedAdminAssign = isAdmin && features.feedAdminAssign === true;
+  const [assignLeadJob, setAssignLeadJob] = useState(null);
+  // Admin "Delete" on LinkedIn Feed rows (after review): ids removed this session,
+  // hidden at once before the parent's refetch lands.
+  const [deletedIds, setDeletedIds] = useState(() => new Set());
+  const [deleteError, setDeleteError] = useState(null); // { jobId, text }
+  const deleteLead = useCallback(async (j) => {
+    if (!window.confirm(`Delete "${j.title}" (${j.company || "no company"})? This removes the LinkedIn Feed lead permanently.`)) return;
+    setDeleteError(null);
+    try {
+      await deleteFeedLead(j.id);
+      setDeletedIds((prev) => new Set(prev).add(j.id));
+      onDataChanged?.();
+    } catch (err) {
+      setDeleteError({ jobId: j.id, text: err?.message || "Couldn't delete this lead." });
+    }
+  }, [onDataChanged]);
   const [assignOverrides, setAssignOverrides] = useState({}); // { [jobId]: assignedTo | null }
   const assignedOf = (j) => (j.id in assignOverrides ? assignOverrides[j.id] : j.assignedTo);
   // My Workspace "Convert": the row being converted ({ job, pocName }) and the ids
@@ -402,6 +449,8 @@ export default function JobsTable({
         const want = filters.jobType === "not_specified" ? "" : filters.jobType;
         if ((j.jobTypeClass || "") !== want) return false;
       }
+      if (filters.review === "flagged" && j.passedFilter !== false) return false;
+      if (filters.review === "qualified" && j.passedFilter === false) return false;
       if (!jobMatchesContact(j, filters.contact)) return false;
       if (query.trim()) {
         const q = query.toLowerCase();
@@ -480,6 +529,7 @@ export default function JobsTable({
       country: filters.country !== "all" ? filters.country : "",
       company_country: filters.companyCountry !== "all" ? filters.companyCountry : "",
       job_type: filters.jobType && filters.jobType !== "all" ? filters.jobType : "",
+      review: filters.review && filters.review !== "all" ? filters.review : "",
       contact: filters.contact.join(","),
       ...(serverExtraParams || {}),
     });
@@ -508,6 +558,7 @@ export default function JobsTable({
     if (filters.country !== "all") sp.set("country", filters.country);
     if (filters.companyCountry !== "all") sp.set("companyCountry", filters.companyCountry);
     if (filters.jobType && filters.jobType !== "all") sp.set("jobType", filters.jobType);
+    if (filters.review && filters.review !== "all") sp.set("review", filters.review);
     if (query.trim()) sp.set("q", query.trim());
     if (sort.col !== "posted" || sort.dir !== "desc") { sp.set("sort", sort.col); sp.set("dir", sort.dir); }
     if (page > 1) sp.set("page", String(page));
@@ -632,6 +683,8 @@ export default function JobsTable({
           options={COMPANY_SIZE_FILTER_OPTIONS} />
         <Select label="Job type" value={filters.jobType || "all"} onChange={(v) => setFilters((f) => ({ ...f, jobType: v }))}
           options={JOB_TYPE_FILTER_OPTIONS} />
+        <Select label="Review" value={filters.review || "all"} onChange={(v) => setFilters((f) => ({ ...f, review: v }))}
+          options={REVIEW_FILTER_OPTIONS} />
         <SearchableSelect label="Company Location" variant="location" value={filters.companyCountry} onChange={(v) => setFilters((f) => ({ ...f, companyCountry: v }))}
           options={[{ value: "all", label: "All" }, ...companyCountries.map((c) => ({ value: c, label: c }))]}
           loading={serverMode && !facets} />
@@ -698,6 +751,7 @@ export default function JobsTable({
               {!loading && pageRows.map((j) => {
                 // My Workspace lists my assigned jobs only — a row just unassigned here leaves it.
                 if (workspace && hiddenInWorkspace(j)) return null;
+                if (deletedIds.has(j.id)) return null;  // admin deleted this feed lead
                 // One normalized contact view per row — the cells below read the
                 // same values the filters, run stats and CSV export count.
                 const c = jobContact(j);
@@ -778,6 +832,7 @@ export default function JobsTable({
                         <span className="ha-ws-ellip" style={{ fontSize: 12.5, color: C.text }} title={j.company}>{j.company}</span>
                         <CompanySizeCell band={j.companySize} tier={j.companySizeTier} inline />
                       </div>
+                      <FlaggedNote job={j} />
                       {releaseErrorEl}
                     </td>
                     <td className="ha-td" style={{ color: C.text }}>
@@ -845,6 +900,7 @@ export default function JobsTable({
                   <td className="ha-td" style={{ color: C.text }}>{j.company}</td>
                   <td className="ha-td">
                     <CompanySizeCell band={j.companySize} tier={j.companySizeTier} />
+                    <FlaggedNote job={j} />
                   </td>
                   <td className="ha-td" style={{ color: C.text }}>
                     {contacted || j.siblingCount > 0 ? (
@@ -945,7 +1001,17 @@ export default function JobsTable({
                   <td className="ha-td" style={{ whiteSpace: "nowrap", color: C.textSoft }}>{j.postedDate || "—"}</td>
                   <td className="ha-td ajm-action">
                     <AssignCell assignedTo={assignedTo} myEmail={myEmail} isAdmin={isAdmin} onOpen={() => setAssignModalJob(j)}
-                      onRelease={isAdmin && assignedTo ? () => releaseJob(j, assignedTo.name) : undefined} />
+                      onRelease={isAdmin && assignedTo ? () => releaseJob(j, assignedTo.name) : undefined}
+                      onAssignToLead={feedAdminAssign && c.source === FEED_SOURCE ? () => setAssignLeadJob(j) : undefined} />
+                    {isAdmin && c.source === FEED_SOURCE && (
+                      <div style={{ marginTop: 6 }}>
+                        <button type="button" className="ajm-link danger" onClick={() => deleteLead(j)}
+                          title="Delete this LinkedIn Feed lead after review">Delete</button>
+                      </div>
+                    )}
+                    {deleteError?.jobId === j.id && (
+                      <div style={{ marginTop: 4, fontSize: 11.5, color: "#B91C1C" }}>{deleteError.text}</div>
+                    )}
                     {releaseErrorEl}
                   </td>
                   </>)}
@@ -992,6 +1058,14 @@ export default function JobsTable({
           assignedTo={assignedOf(assignModalJob)}
           onChange={(next) => { setAssignOverrides((prev) => ({ ...prev, [assignModalJob.id]: next })); onDataChanged?.(); }}
           onClose={() => setAssignModalJob(null)}
+        />
+      )}
+      {assignLeadJob && (
+        <AssignToLeadModal
+          job={assignLeadJob}
+          assignedTo={assignedOf(assignLeadJob)}
+          onChange={(next) => { setAssignOverrides((prev) => ({ ...prev, [assignLeadJob.id]: next })); onDataChanged?.(); }}
+          onClose={() => setAssignLeadJob(null)}
         />
       )}
       {workspace && <JobCommentStyles />}

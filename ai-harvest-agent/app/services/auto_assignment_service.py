@@ -25,6 +25,13 @@ serialise; every UPDATE is additionally conditional on the job still being
 unassigned, so a manual "Assign to me" (or a parallel writer) always wins and a
 job is never assigned twice. A lost race doesn't consume a rotation slot.
 
+LinkedIn Feed leads skip the round-robin while LINKEDIN_FEED_ROUND_ROBIN_ASSIGN is
+off (the default): they stay unassigned for an admin to hand to a Business Lead
+(POST /jobs/{id}/assign-to) or for scripts/assign_linkedin_feed_leads.py, which calls
+assign_feed_leads_round_robin(). The sticky contact-owner rule still applies to them,
+except to a feed lead flagged for review (passed_filter=false, LINKEDIN_FEED_KEEP_ALL):
+those are never auto-assigned — an admin checks them, then assigns or deletes them.
+
 Demand Search jobs (source "Demand" — uploaded client requirements, not
 harvested) never enter the rotation. Instead assign_jobs_to_searcher() gives a
 Demand batch's jobs to the user who ran the search, but only when that user is
@@ -40,7 +47,7 @@ from datetime import datetime, timezone
 from typing import Iterable
 
 import structlog
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, not_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -65,6 +72,9 @@ SEARCHER_ASSIGN_NOTE = "Auto-assigned (Demand search owner)"
 SOURCE_AUTO = "auto"
 SOURCE_CONTACT = "contact"  # sticky owner of an already-called contact
 SOURCE_DEMAND = "demand"
+SOURCE_ADMIN = "admin"  # an admin assigned it to a Business Lead (POST /jobs/{id}/assign-to)
+
+FEED_SOURCE = "LinkedIn Feed"
 
 # Keep IN (...) lists comfortably under every driver's bind-parameter limit.
 _ID_CHUNK = 500
@@ -143,35 +153,58 @@ async def _lock_rotation(db: AsyncSession, tenant_id: str) -> JobAssignmentRotat
     return result.scalar_one()
 
 
-def _eligible_stmt():
-    """Base SELECT (id, tenant_id) of unassigned, non-Demand jobs with ≥1 email or phone."""
+def is_feed_source(source: str | None) -> bool:
+    """True for a LinkedIn Feed lead's source (case-insensitive)."""
+    return (source or "").strip().lower() == FEED_SOURCE.lower()
+
+
+def feed_round_robin_enabled() -> bool:
+    """LINKEDIN_FEED_ROUND_ROBIN_ASSIGN — off = feed leads skip the rotation and admins
+    assign them (POST /jobs/{id}/assign-to)."""
+    return bool(getattr(get_settings(), "linkedin_feed_round_robin_assign", False))
+
+
+def _flagged_feed_lead():
+    """SQL predicate: a LinkedIn Feed lead flagged for review (passed_filter false)."""
+    return and_(func.lower(ScrapedJobORM.source) == FEED_SOURCE.lower(),
+                ScrapedJobORM.passed_filter.is_(False))
+
+
+def _eligible_stmt(include_flagged_feed: bool = False):
+    """Base SELECT (id, tenant_id, source) of unassigned, non-Demand jobs with ≥1 email
+    or phone — minus flagged LinkedIn Feed leads unless ``include_flagged_feed``."""
     presence = _contact_presence_exprs()
-    return (
-        select(ScrapedJobORM.id, ScrapedJobORM.tenant_id)
+    stmt = (
+        select(ScrapedJobORM.id, ScrapedJobORM.tenant_id, ScrapedJobORM.source)
         .select_from(ScrapedJobORM)
         .outerjoin(RecruiterORM, ScrapedJobORM.recruiter_id == RecruiterORM.id)
         .where(_unassigned(), _not_demand_job(), or_(presence["email"], presence["mobile"]))
     )
+    if not include_flagged_feed:
+        stmt = stmt.where(not_(_flagged_feed_lead()))
+    return stmt
 
 
 async def _eligible_jobs(
-    db: AsyncSession, job_ids: list[str] | None, run_pk: str | None
-) -> list[tuple[str, str]]:
-    """[(job id, tenant id)] in job order. Explicit ``job_ids`` keep the caller's
-    (insertion) order; a ``run_pk`` scan orders by scraped_at, created_at, id."""
+    db: AsyncSession, job_ids: list[str] | None, run_pk: str | None,
+    include_flagged_feed: bool = False,
+) -> list[tuple[str, str, str]]:
+    """[(job id, tenant id, source)] in job order. Explicit ``job_ids`` keep the
+    caller's (insertion) order; a ``run_pk`` scan orders by scraped_at, created_at, id."""
     if job_ids is not None:
-        found: dict[str, str] = {}
+        found: dict[str, tuple[str, str]] = {}
         for i in range(0, len(job_ids), _ID_CHUNK):
             chunk = job_ids[i:i + _ID_CHUNK]
-            rows = await db.execute(_eligible_stmt().where(ScrapedJobORM.id.in_(chunk)))
-            found.update({jid: tid for jid, tid in rows.all()})
-        return [(jid, found[jid]) for jid in job_ids if jid in found]
+            rows = await db.execute(
+                _eligible_stmt(include_flagged_feed).where(ScrapedJobORM.id.in_(chunk)))
+            found.update({jid: (tid, src) for jid, tid, src in rows.all()})
+        return [(jid, *found[jid]) for jid in job_ids if jid in found]
     rows = await db.execute(
-        _eligible_stmt()
+        _eligible_stmt(include_flagged_feed)
         .where(ScrapedJobORM.run_id == run_pk)
         .order_by(ScrapedJobORM.scraped_at, ScrapedJobORM.created_at, ScrapedJobORM.id)
     )
-    return [(jid, tid) for jid, tid in rows.all()]
+    return [(jid, tid, src) for jid, tid, src in rows.all()]
 
 
 async def _assign_contact_owners(
@@ -214,10 +247,13 @@ async def _assign_contact_owners(
     return handled, total
 
 
-async def _assign_tenant(db: AsyncSession, tenant_id: str, job_ids: list[str]) -> int:
+async def _assign_tenant(
+    db: AsyncSession, tenant_id: str, job_ids: list[str], no_rotation: set[str] | None = None,
+) -> int:
     """Give ``job_ids`` (one tenant, job order) to its Business Leads: first each
-    called contact's owner (_assign_contact_owners), then the rest round-robin.
-    Returns how many jobs were assigned."""
+    called contact's owner (_assign_contact_owners), then the rest round-robin —
+    except ids in ``no_rotation`` (LinkedIn Feed leads while feed round-robin is
+    off), which stay unassigned. Returns how many jobs were assigned."""
     leads = await active_business_leads(db, tenant_id)
     if not leads:
         logger.info("job_auto_assign_skipped", reason="no_business_leads",
@@ -226,6 +262,12 @@ async def _assign_tenant(db: AsyncSession, tenant_id: str, job_ids: list[str]) -
     sticky, sticky_assigned = await _assign_contact_owners(
         db, tenant_id, job_ids, leads, datetime.now(timezone.utc))
     job_ids = [j for j in job_ids if j not in sticky]
+    if no_rotation:
+        skipped = [j for j in job_ids if j in no_rotation]
+        if skipped:
+            logger.info("job_auto_assign_feed_skipped", tenant_id=tenant_id, jobs=len(skipped),
+                        reason="linkedin_feed_round_robin_assign off — admin assigns")
+            job_ids = [j for j in job_ids if j not in no_rotation]
     if not job_ids:
         return sticky_assigned
     rotation = await _lock_rotation(db, tenant_id)
@@ -262,19 +304,27 @@ async def _assign_tenant(db: AsyncSession, tenant_id: str, job_ids: list[str]) -
 
 
 async def _auto_assign(
-    db: AsyncSession, job_ids: list[str] | None, run_pk: str | None
+    db: AsyncSession, job_ids: list[str] | None, run_pk: str | None,
+    *, force_round_robin: bool = False,
 ) -> int:
-    """Unguarded core of auto_assign_jobs (no settings check, no savepoint)."""
-    eligible = await _eligible_jobs(db, job_ids, run_pk)
+    """Unguarded core of auto_assign_jobs (no settings check, no savepoint).
+    ``force_round_robin`` puts LinkedIn Feed leads in the rotation even while
+    LINKEDIN_FEED_ROUND_ROBIN_ASSIGN is off, flagged ones included (the backlog
+    script, which leaves flagged leads out itself unless --include-flagged)."""
+    eligible = await _eligible_jobs(db, job_ids, run_pk, include_flagged_feed=force_round_robin)
     if not eligible:
         logger.debug("job_auto_assign_skipped", reason="no_eligible_jobs", run_pk=run_pk)
         return 0
+    skip_feed = not force_round_robin and not feed_round_robin_enabled()
     by_tenant: dict[str, list[str]] = {}
-    for jid, tid in eligible:
+    no_rotation: set[str] = set()
+    for jid, tid, src in eligible:
         by_tenant.setdefault(tid or "", []).append(jid)
+        if skip_feed and is_feed_source(src):
+            no_rotation.add(jid)
     total = 0
     for tenant_id in sorted(by_tenant):  # fixed lock order → no cross-tenant deadlock
-        total += await _assign_tenant(db, tenant_id, by_tenant[tenant_id])
+        total += await _assign_tenant(db, tenant_id, by_tenant[tenant_id], no_rotation)
     return total
 
 
@@ -304,6 +354,26 @@ async def auto_assign_jobs(
     except Exception as exc:
         logger.warning("job_auto_assign_failed", error=str(exc), run_pk=run_pk)
         return 0
+
+
+async def assign_feed_leads_round_robin(db: AsyncSession, job_ids: Iterable[str]) -> int:
+    """Deal ``job_ids`` (LinkedIn Feed leads, in job order) out to their tenants'
+    Business Leads exactly like auto_assign_jobs — contact owner first, then the
+    tenant's round-robin rotation, only jobs still unassigned with an email or phone
+    — but regardless of LINKEDIN_FEED_ROUND_ROBIN_ASSIGN / JOB_AUTO_ASSIGN_ENABLED.
+    For scripts/assign_linkedin_feed_leads.py. Runs in the caller's transaction
+    and raises on failure (the caller commits or rolls back)."""
+    ids = list(job_ids)
+    if not ids:
+        return 0
+    return await _auto_assign(db, ids, None, force_round_robin=True)
+
+
+async def business_lead_email(db: AsyncSession, email: str, tenant_id: str) -> str | None:
+    """The stored email of ``email``'s user when they are an active Business Lead of
+    ``tenant_id`` (case-insensitive); None otherwise. Used by the admin
+    "Assign to Business Lead" action."""
+    return await _business_lead_email(db, email, tenant_id)
 
 
 async def _business_lead_email(db: AsyncSession, email: str, tenant_id: str) -> str | None:

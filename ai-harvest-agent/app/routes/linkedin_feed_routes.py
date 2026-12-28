@@ -289,17 +289,20 @@ async def _run_feed_background_impl(
                   hint="harvest_runs row was not created — leads cannot be stored")
 
     status_str = "stopped" if stopped else ("success" if leads else "no_results")
+    flagged = sum(1 for d in final_dicts if d.get("passed_filter") is False)
+    flagged_note = f" ({flagged} flagged for review)" if flagged else ""
     if stopped:
-        final_message = f"Harvest stopped — {len(leads)} leads saved"
+        final_message = f"Harvest stopped — {len(leads)} leads saved{flagged_note}"
     elif interrupted:
         final_message = (
-            f"Browser closed early — {len(leads)} vendor leads saved from the posts collected"
+            f"Browser closed early — {len(leads)} vendor leads saved from the posts "
+            f"collected{flagged_note}"
         )
     else:
-        final_message = f"Harvest complete — {len(leads)} vendor leads"
+        final_message = f"Harvest complete — {len(leads)} vendor leads{flagged_note}"
     log.info(
         "linkedin_feed_completed",
-        leads=len(leads), status=status_str, token_usage=token_usage.get("total", {}),
+        leads=len(leads), flagged_for_review=flagged, status=status_str, token_usage=token_usage.get("total", {}),
         collection_error=interrupted or None,
     )
     JobTracker.update(

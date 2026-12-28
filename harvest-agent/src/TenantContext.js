@@ -23,6 +23,9 @@ export const INTERNAL_TENANT = {
     jobs: true, history: true, sources: true, leads: true, contacts: true,
     outreach: true, rules: true, analytics: true, ruleEngineRedesign: false,
     demand: true,
+    // Admin "Assign to BL" on LinkedIn Feed rows (backend: on while
+    // LINKEDIN_FEED_ROUND_ROBIN_ASSIGN is off, the default).
+    feedAdminAssign: true,
   },
 };
 

@@ -9,6 +9,8 @@ A feed lead's poster is asked about (by their LinkedIn profile URL) only when AL
      (LINKEDIN_FEED_APOLLO_PHONE_MIN_EMPLOYEES, default 501 ⇒ "501-1,000" and up);
   4. no phone yet and no open Apollo phone request (checked by
      outreach_phone_service.request_phone, which also does the budget check).
+  5. the lead is not flagged for review (passed_filter is not false — a post the
+     pipeline would drop, kept by LINKEDIN_FEED_KEEP_ALL).
 
 Capped at LINKEDIN_FEED_APOLLO_PHONE_MAX requests per run, and gated by
 LINKEDIN_FEED_APOLLO_PHONE plus APOLLO_REVEAL_PHONE and APOLLO_WEBHOOK_URL (without
@@ -67,7 +69,13 @@ async def _candidates(run_pk: str, min_employees: int) -> list[dict]:
         rows = (await db.execute(
             select(ScrapedJobORM, RecruiterORM)
             .outerjoin(RecruiterORM, RecruiterORM.id == ScrapedJobORM.recruiter_id)
-            .where(ScrapedJobORM.run_id == run_pk, ScrapedJobORM.source == FEED_SOURCE)
+            .where(
+                ScrapedJobORM.run_id == run_pk,
+                ScrapedJobORM.source == FEED_SOURCE,
+                # Flagged for review (LINKEDIN_FEED_KEEP_ALL): may still be
+                # rejected by hand, so no Apollo credits are spent on it.
+                ScrapedJobORM.passed_filter.isnot(False),
+            )
         )).all()
 
     out: list[dict] = []

@@ -180,6 +180,12 @@ async def read_current_user(
             "type": tenant_row.type if tenant_row else "internal",
             "region": tenant_row.region if tenant_row else "",
             "theme": cfg.get("theme", {}),
-            "features": cfg.get("features", {}),
+            # feedAdminAssign: admins get "Assign to BL" on LinkedIn Feed rows while
+            # feed round-robin is off (POST /jobs/{id}/assign-to). Server-wide, not
+            # per tenant; the endpoint enforces it too.
+            "features": {
+                **cfg.get("features", {}),
+                "feedAdminAssign": not settings.linkedin_feed_round_robin_assign,
+            },
         },
     }

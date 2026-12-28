@@ -6,6 +6,10 @@ GET /jobs, but only the assignee (or an admin) can open its detail or run
 outreach on it — the routes call ensure_job_access() before doing either. The
 assignee can release the job again, and so can an admin; nobody else can.
 
+Admins can also hand a LinkedIn Feed lead to a Business Lead
+(assign_job_to_business_lead, POST /jobs/{id}/assign-to) while feed round-robin
+(LINKEDIN_FEED_ROUND_ROBIN_ASSIGN) is off.
+
 Identity is the user's email (users have no separate display name); the shown
 name is derived from it at claim time. Matching is case-insensitive.
 """
@@ -142,3 +146,92 @@ async def unassign_job(db: AsyncSession, job_id: str, user: AuthenticatedUser) -
     await db.commit()
     await db.refresh(job)
     return job
+
+
+async def assign_job_to_business_lead(
+    db: AsyncSession, job_id: str, lead_email: str, admin: AuthenticatedUser, note: str = "",
+) -> ScrapedJobORM:
+    """Admin "Assign to Business Lead" for a LinkedIn Feed lead (POST /jobs/{id}/assign-to).
+
+    Available while LINKEDIN_FEED_ROUND_ROBIN_ASSIGN is off (the default) — feed leads
+    are then not dealt out automatically. ``lead_email`` must be an active Business
+    Lead of the lead's tenant. An admin may reassign a lead someone already holds;
+    re-picking the current owner only updates the note. Stored with
+    assignment_source "admin". Raises 403 (not an admin), 404 (unknown job / other
+    tenant), 409 (feed round-robin is on) or 422 (not a feed lead / not a Business Lead)."""
+    # Imported lazily: auto_assignment_service imports this module.
+    from app.services.auto_assignment_service import (
+        SOURCE_ADMIN,
+        business_lead_email,
+        feed_round_robin_enabled,
+        is_feed_source,
+    )
+
+    if not admin.is_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admins only")
+    row = await db.execute(
+        apply_tenant(select(ScrapedJobORM).where(ScrapedJobORM.id == job_id), ScrapedJobORM.tenant_id)
+    )
+    job = row.scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Job {job_id} not found")
+    if not is_feed_source(job.source):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Only LinkedIn Feed leads can be assigned to a Business Lead by an admin.",
+        )
+    if feed_round_robin_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="LinkedIn Feed leads are assigned round-robin "
+                   "(LINKEDIN_FEED_ROUND_ROBIN_ASSIGN=true), so admin assignment is off.",
+        )
+    lead = await business_lead_email(db, lead_email or "", job.tenant_id)
+    if lead is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"{(lead_email or '').strip() or 'That user'} is not an active Business Lead "
+                   "of this lead's workspace.",
+        )
+    same_owner = (job.assigned_to_email or "").strip().lower() == lead.lower()
+    job.assigned_to_email = lead
+    job.assigned_to_name = display_name_from_email(lead)
+    job.assignment_note = (note or "").strip()[:NOTE_MAX_LEN]
+    job.assignment_source = SOURCE_ADMIN
+    if not same_owner:  # a new owner gets a fresh claim time and 7-day reminder
+        job.assigned_at = datetime.now(timezone.utc)
+        job.assignment_reminder_done_at = None
+    await db.commit()
+    await db.refresh(job)
+    return job
+
+
+async def delete_feed_lead(db: AsyncSession, job_id: str, admin: AuthenticatedUser) -> dict[str, Any]:
+    """Admin review action: permanently delete a LinkedIn Feed lead (DELETE /jobs/{id}),
+    e.g. after checking a flagged one (LINKEDIN_FEED_KEEP_ALL stores every post).
+
+    Only the scraped_jobs row is removed; its comments / call logs are soft links and
+    stay as history. Raises 403 (not an admin), 404 (unknown job / other tenant) or
+    422 (not a LinkedIn Feed lead — harvested jobs of other sources are never deleted
+    here). Returns {"job_id", "deleted": True, "company", "job_title"}."""
+    from sqlalchemy import delete
+
+    from app.services.auto_assignment_service import is_feed_source
+
+    if not admin.is_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admins only")
+    row = await db.execute(
+        apply_tenant(select(ScrapedJobORM).where(ScrapedJobORM.id == job_id), ScrapedJobORM.tenant_id)
+    )
+    job = row.scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Job {job_id} not found")
+    if not is_feed_source(job.source):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Only LinkedIn Feed leads can be deleted.",
+        )
+    out = {"job_id": job_id, "deleted": True, "company": job.company or "", "job_title": job.job_title or ""}
+    await db.execute(delete(ScrapedJobORM).where(ScrapedJobORM.id == job_id))
+    await db.commit()
+    return out

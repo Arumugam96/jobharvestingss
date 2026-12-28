@@ -264,6 +264,23 @@ export function assignJob(jobId, note = "") {
   });
 }
 
+/** DELETE /jobs/{id} — admin: permanently delete a LinkedIn Feed lead after review.
+ * Returns { job_id, deleted: true }; 422 for any other source. */
+export function deleteFeedLead(jobId) {
+  return request(`/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE" });
+}
+
+/** POST /jobs/{id}/assign-to — admin: give a LinkedIn Feed lead to a Business Lead
+ * (`email`), with an optional note; may reassign a held lead. Returns
+ * { job_id, assigned_to }. 409 while feed round-robin is on; 422 when the job isn't
+ * a feed lead or `email` isn't an active Business Lead of its workspace. */
+export function assignJobToLead(jobId, email, note = "") {
+  return request(`/jobs/${encodeURIComponent(jobId)}/assign-to`, {
+    method: "POST",
+    body: JSON.stringify({ email, note }),
+  });
+}
+
 /** GET /jobs/{id}/comments — the job's comments, newest first:
  * { job_id, comments: [{id, body, author_name, author_email, created_at, updated_at, edited, can_edit}],
  *   assignment_note }. 403 if the job is locked to someone else (admins pass). */
