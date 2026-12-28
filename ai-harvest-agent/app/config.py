@@ -218,8 +218,9 @@ class Settings(BaseSettings):
     linkedin_feed_apollo_phone:               bool = True
     linkedin_feed_apollo_phone_max:           int = 10     # phone requests per feed run
     linkedin_feed_apollo_phone_min_employees: int = 501
-    # Keep every feed post: nothing is dropped. Every collected post is classified and
-    # extracted by the LLM and stored; one the pipeline would drop (LLM rejection,
+    # Keep every IT feed post. Non-IT posts are still dropped (LLM it_relevance=false,
+    # or no IT term in the text — those cost no LLM call). Every IT post is classified
+    # and extracted by the LLM and stored; one the pipeline would drop (LLM rejection,
     # vendor ask, staffing firm ≤500 employees, empty extraction, no keywords) is
     # stored with passed_filter=false ("Flagged" in the UI). Every row carries the
     # LLM's decision in filter_reason, so an admin can check it, then assign or delete

@@ -7,9 +7,12 @@
   can poll progress. Only one run at a time (one headless browser per run).
 - Requests: tenders + signals flattened into the row shape the page's table renders. With
   keywords, only rows a search for one of them found (`search_keywords`), never a text match.
+  Tenders are listed only while live (`is_live_tender`): open for bids, never awarded /
+  cancelled / planning, and on Find a Tender a UK4 Tender notice.
 """
 import asyncio
 import logging
+import re
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
@@ -18,6 +21,7 @@ from urllib.parse import urlparse
 
 from sqlmodel import col, select
 
+from app.dynamic365.config import get_settings
 from app.dynamic365.db import session_scope
 from app.dynamic365.extractors.base import SourceSpec
 from app.dynamic365.models import CrawlLog, Signal, Tender
@@ -225,6 +229,37 @@ def _source_name(source_type: str, url: str) -> str:
     return CHANNELS[cid]["name"] if cid else urlparse(url).netloc
 
 
+# Tender statuses that mean there is nothing left to bid on: OCDS planning/closed states, an
+# award ("awarded (active)"), Contracts Finder's "awarded contract" / "closed" / "withdrawn".
+_DEAD_STATUS = re.compile(
+    r"^\s*(awarded|cancel|complete|unsuccessful|withdrawn|planning|planned|closed|future)", re.I
+)
+_FTS_CODE = re.compile(r"^\s*((?:UK|F)\d+)\b", re.I)
+
+
+def is_live_tender(t: Tender, today: date) -> bool:
+    """Whether a tender belongs in the RFP Discovery list: open for bids today (never a
+    "Renewal" row), not awarded/cancelled/planning, and for Find a Tender a live notice code
+    (UK4 Tender notice by default). Awarded, planning and cancelled notices stay in the DB
+    for the renewal radar (/radar) but are not shown as requests."""
+    if score_tender(t, today).window != "open_now":
+        return False
+    if t.status and _DEAD_STATUS.match(t.status):
+        return False
+    if t.source_type == "uk_tender_fts":
+        m = _FTS_CODE.match(t.notice_type or "")
+        live = {c.upper() for c in get_settings().live_fts_notice_codes}
+        return bool(m) and m.group(1).upper() in live
+    if t.source_type == "uk_tender_cf":
+        # Contracts Finder has no UK codes; its equivalent of UK4 is an open "Contract" notice
+        # ("Open opportunity"), not a Pipeline / pre-procurement (future opportunity) notice.
+        kind = (t.notice_type or "").lower()
+        return (t.status or "").lower() in ("open", "open opportunity") and not any(
+            w in kind for w in ("pipeline", "preprocurement", "pre-procurement", "future")
+        )
+    return True
+
+
 def _tender_row(t: Tender, today: date) -> dict[str, Any]:
     sc = score_tender(t, today)
     open_now = sc.window == "open_now"
@@ -287,7 +322,11 @@ async def requests(keywords: list[str] | None = None, channel_ids: list[str] | N
         tenders = (await session.exec(select(Tender))).all()
         signals = (await session.exec(select(Signal))).all()
     pairs: list[tuple[dict[str, Any], list[str]]] = []
-    pairs += [(_tender_row(t, today), t.search_keywords or []) for t in tenders if types is None or t.source_type in types]
+    pairs += [
+        (_tender_row(t, today), t.search_keywords or [])
+        for t in tenders
+        if (types is None or t.source_type in types) and is_live_tender(t, today)
+    ]
     pairs += [(_signal_row(s, today), s.search_keywords or []) for s in signals if types is None or s.source_type in types]
     out = []
     for row, found_by in pairs:

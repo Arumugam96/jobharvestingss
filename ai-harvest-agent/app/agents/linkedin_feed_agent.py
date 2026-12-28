@@ -17,8 +17,10 @@ capability / captive centre); the LLM decides keep vs drop and labels which:
     requirement for vendors or partners to fill.
 The two vendor asks are kept only with LINKEDIN_FEED_KEEP_VENDOR_ASKS=true (default
 off: IT hiring posts only; vendor asks are recorded as "dropped_vendor_ask").
-LINKEDIN_FEED_KEEP_ALL (default on) — nothing is dropped: every collected post is
-classified AND extracted by the LLM and stored. A post the pipeline would drop is
+LINKEDIN_FEED_KEEP_ALL (default on) — every IT post is stored: it is classified AND
+extracted by the LLM, whatever the decision. Non-IT posts are still dropped: the LLM
+says it_relevance=false, or the post has no IT term at all (no LLM call is spent on
+it; an unjudged post is kept only if it has one). A post the pipeline would drop is
 stored "flagged" (passed_filter=false) with why in scraped_jobs.filter_reason, and
 every row carries the LLM's decision (keep/drop, category, confidence, urgency,
 reason) in filter_reason too, so an admin can check it, then assign or delete the
@@ -1578,8 +1580,11 @@ class LinkedInFeedAgent:
             }
 
             keyword_match = _is_candidate(text)
-            if not keyword_match and not self._keep_all:
-                rec["stage"] = "filtered_out_not_candidate"
+            # LINKEDIN_FEED_KEEP_ALL stores IT posts only: a post with no IT term at
+            # all is not sent to the LLM, and an unjudged one is kept only with one.
+            it_term = bool(_IT_TERM_RE.search(text))
+            if not keyword_match and not (self._keep_all and it_term):
+                rec["stage"] = "dropped_not_it" if self._keep_all else "filtered_out_not_candidate"
                 diag.append(rec)
                 logger.info(
                     "linkedin_feed_post_filtered", idx=idx, urn=rec["urn"][:40],
@@ -1592,12 +1597,16 @@ class LinkedInFeedAgent:
                     "linkedin_feed_post_candidate", idx=idx, urn=rec["urn"][:40],
                     author=rec["author"][:60], found_via=rec["found_via"], snippet=text[:120],
                 )
-            else:  # LINKEDIN_FEED_KEEP_ALL: the LLM judges it anyway
+            else:  # LINKEDIN_FEED_KEEP_ALL: an IT post — the LLM judges it anyway
                 rec["keyword_match"] = False
                 logger.info("linkedin_feed_post_no_keywords_kept", idx=idx,
                             urn=rec["urn"][:40], snippet=text[:120])
 
             if llm_down or self._llm_calls_made >= self._llm_max_calls:
+                if self._keep_all and not it_term:  # unjudged and no IT term → drop
+                    rec["stage"] = "dropped_not_it_unclassified"
+                    diag.append(rec)
+                    continue
                 if not self._keep_all:
                     logger.warning("linkedin_feed_llm_cap_reached", cap=self._llm_max_calls, idx=idx)
                     rec["stage"] = "skipped_llm_cap"
@@ -1638,6 +1647,9 @@ class LinkedInFeedAgent:
                         empty_reply=not classification,
                     )
                     rejected = not keeper and not deferred
+                    # The LLM says it is not an IT post: dropped even with
+                    # LINKEDIN_FEED_KEEP_ALL (an empty reply is unknown → kept flagged).
+                    not_it = bool(classification) and not classification.get("it_relevance")
                     drop_stage = ""
                     if rejected:
                         drop_stage = (
@@ -1645,8 +1657,8 @@ class LinkedInFeedAgent:
                             if self._is_vendor_ask_off(classification)
                             else "classified_not_prospect"
                         )
-                        if not self._keep_all:
-                            rec["stage"] = drop_stage
+                        if not self._keep_all or not_it:
+                            rec["stage"] = "dropped_not_it" if self._keep_all else drop_stage
                             diag.append(rec)
                             continue
                     else:
@@ -1710,7 +1722,7 @@ class LinkedInFeedAgent:
                         llm_down = True  # the rest are stored unprocessed
                     else:
                         logger.warning("linkedin_feed_post_llm_error", idx=idx, error=str(exc))
-                    if not self._keep_all:
+                    if not self._keep_all or not it_term:
                         diag.append(rec)
                         continue
                     lead = self._raw_lead(raw, text, f"Not classified: LLM error ({str(exc)[:80]})",
@@ -1724,7 +1736,7 @@ class LinkedInFeedAgent:
                     )
                     rec["stage"] = "error"
                     rec["error"] = str(exc)[:300]
-                    if not self._keep_all:
+                    if not self._keep_all or not it_term:
                         diag.append(rec)
                         continue
                     lead = self._raw_lead(raw, text, f"Processing error ({type(exc).__name__})",

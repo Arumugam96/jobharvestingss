@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     source_timeout_s: int = 420
     # Days ahead of a contract end/renewal date that we treat as "in window"
     renewal_window_days: int = 365
+    # RFP Discovery lists only live, biddable tenders. Find a Tender notice codes that count as
+    # live (UK4 = Tender notice); every other code (UK1-3 planning, UK5+ award/contract/
+    # termination) is hidden. Env: D365_LIVE_FTS_NOTICE_CODES='["UK4"]'
+    live_fts_notice_codes: list[str] = ["UK4"]
     # Keyword search (RFP Discovery "Run search"): at most this many results are read per
     # keyword per site, and tender searches only look at notices published this recently.
     search_max_results: int = 10
