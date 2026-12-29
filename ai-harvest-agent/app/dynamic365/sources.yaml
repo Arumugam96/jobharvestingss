@@ -44,6 +44,24 @@ searches:
     url: https://api.langsearch.com/v1/web-search
     method: LangSearch open-web search with the phrasings below; buyer/seller check before any page is read
 
+# Unstarred keywords (app/dynamic365/keywords.py pairs). Starred keywords are searched one by one,
+# as always. Each unstarred keyword is also searched PAIRED with a starred one
+# ("Dynamics 365 Business Central"), after the starred searches. A lead is still saved only
+# when it mentions a starred keyword.
+#   Contracts Finder, Find a Tender   up to max_pair_searches paired searches per site per run
+#   Economic Times                    each unstarred keyword alone (one topic page per subject),
+#                                     up to max_pair_searches per run
+#   Web search                        pairs use what is left of web_search.max_searches_per_run
+#   SAM.gov                           no extra calls: unstarred keywords only decide which
+#                                     notices get their description read first
+#   LinkedIn posts                    starred keywords + pairs, at most 4 queries
+#                                     (harvest-agent/src/pages/RFPDiscovery.jsx LI_MAX_QUERIES)
+# Table tags: at most max_tags per lead, starred first; an unstarred keyword is tagged only when
+# its search found the lead, it is in the title, or the text mentions it at least twice.
+keyword_pairs:
+  max_pair_searches: 6
+  max_tags: 3
+
 # SAM.gov, US federal opportunities (app/dynamic365/sam.py). EVERY API call counts against the
 # key's daily limit (as low as 10/day for an account without a SAM.gov role, 1,000 with one), so
 # a run never makes more than max_calls_per_run calls. Per run, in this order:

@@ -12,6 +12,7 @@ entry is the canonical spelling used in searches.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from functools import lru_cache
 
 ALIAS_GROUPS: list[list[str]] = [
@@ -87,6 +88,67 @@ def matches(keyword: str, text: str | None) -> str | None:
 def matched_keywords(keywords: list[str], text: str | None) -> list[str]:
     """The keywords (as given) that `text` mentions, in the given order."""
     return [k for k in keywords if matches(k, text)]
+
+
+def count(keyword: str, text: str | None) -> int:
+    """How many times `text` mentions `keyword` (any alias spelling)."""
+    if not text or not keyword.strip():
+        return 0
+    return len(pattern(keyword).findall(text))
+
+
+def same_product(a: str, b: str) -> bool:
+    """'D365' and 'Dynamics 365' are the same keyword (one alias group)."""
+    return canonical(a).lower() == canonical(b).lower()
+
+
+# --------------------------------------------------------------------------- unstarred keywords
+# Starred keywords are searched one by one (a lead must mention at least ONE of them, so they
+# are never ANDed into one query). Each unstarred keyword is searched paired with a starred
+# one ('Dynamics 365 Business Central'): precise, and its results almost always pass the
+# starred check, which still decides what is saved.
+
+
+def optional_terms(starred: list[str], optional: list[str]) -> list[str]:
+    """The unstarred keywords worth searching: trimmed, one per alias group, in the given
+    order, leaving out spellings of a starred keyword ('D365' when 'Dynamics 365' is starred)."""
+    out: list[str] = []
+    for k in (re.sub(r"\s+", " ", k).strip() for k in optional):
+        if k and not any(same_product(k, s) for s in [*starred, *out]):
+            out.append(k)
+    return out
+
+
+@dataclass(frozen=True)
+class Pair:
+    starred: str  # as the user typed it
+    optional: str  # as the user typed it
+
+    @property
+    def query(self) -> str:
+        """Both canonical spellings: 'Dynamics 365 Business Central'. When the unstarred one
+        already contains the starred one ('Dynamics 365 Sales'), it is used alone."""
+        s, o = canonical(self.starred), canonical(self.optional)
+        return o if s.lower() in o.lower() else f"{s} {o}"
+
+
+def pairs(starred: list[str], optional: list[str], limit: int | None = None) -> list[Pair]:
+    """Each unstarred keyword with each starred one, starred-major: every unstarred keyword is
+    paired with the first starred keyword before any is paired with the second, so a `limit`
+    cuts repeats first. Spellings of one keyword are searched once."""
+    stars: list[str] = []
+    for s in (s.strip() for s in starred):
+        if s and not any(same_product(s, x) for x in stars):
+            stars.append(s)
+    out: list[Pair] = []
+    seen: set[str] = set()
+    for s in stars:
+        for o in optional_terms(stars, optional):
+            p = Pair(s, o)
+            if p.query.lower() not in seen:
+                seen.add(p.query.lower())
+                out.append(p)
+    return out if limit is None else out[: max(limit, 0)]
 
 
 def evidence(keyword: str, text: str | None, width: int = 220) -> str | None:

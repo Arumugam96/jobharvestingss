@@ -35,6 +35,8 @@ def ensure_columns(conn: Connection) -> None:
     pending = [
         ("d365_tenders", "search_keywords", f"ALTER TABLE d365_tenders ADD COLUMN search_keywords {json_type}"),
         ("d365_signals", "search_keywords", f"ALTER TABLE d365_signals ADD COLUMN search_keywords {json_type}"),
+        ("d365_tenders", "optional_keywords", f"ALTER TABLE d365_tenders ADD COLUMN optional_keywords {json_type}"),
+        ("d365_signals", "optional_keywords", f"ALTER TABLE d365_signals ADD COLUMN optional_keywords {json_type}"),
     ]
     for table, column, ddl in pending:
         if table in tables and column not in {c["name"] for c in inspector.get_columns(table)}:
@@ -69,16 +71,20 @@ def merge_keywords(*lists: list[str] | None) -> list[str]:
 
 
 async def upsert(session: AsyncSession, row: Tender | Signal) -> None:
-    """Insert or replace by `uid`. `search_keywords` accumulate: re-reading a page (from
-    another search, or the sources.yaml radar) never drops the keywords that found it."""
+    """Insert or replace by `uid`. `search_keywords` and `optional_keywords` accumulate:
+    re-reading a page (from another search, or the sources.yaml radar) never drops the
+    keywords that found it."""
     model = type(row)
     existing = (await session.exec(select(model).where(model.uid == row.uid))).first()
     if existing:
         keywords = merge_keywords(existing.search_keywords, row.search_keywords)
+        optional = merge_keywords(existing.optional_keywords, row.optional_keywords)
         for key, value in row.model_dump(exclude={"id"}).items():
             setattr(existing, key, value)
         existing.search_keywords = keywords
+        existing.optional_keywords = optional
         session.add(existing)
     else:
         row.search_keywords = merge_keywords(row.search_keywords)
+        row.optional_keywords = merge_keywords(row.optional_keywords)
         session.add(row)

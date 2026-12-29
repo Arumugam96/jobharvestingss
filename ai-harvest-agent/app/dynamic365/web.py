@@ -1,8 +1,9 @@
 """Web search channel ("web-search"): open-web LangSearch searches turned into checked leads.
 
 1. Plan   every starred keyword x phrasing (sources.yaml `web_search`) x location picked in the
-          UI, in priority order (first phrasing of each lead type first), cut at
-          `max_searches_per_run` for the WHOLE run.
+          UI, in priority order (first phrasing of each lead type first), then the same for
+          each unstarred keyword paired with a starred one ('Dynamics 365 Business Central'),
+          cut at `max_searches_per_run` for the WHOLE run (paired searches are cut first).
 2. Search LangSearch with `summary: true`, so each hit arrives with page text.
 3. Filter (no LLM, no page fetch): never-lead domains, learned seller domains, hits that do not
           mention any starred keyword (keywords.py), pages whose text is plainly a seller's
@@ -92,6 +93,7 @@ class PlannedSearch:
     lead_type: str
     query: str
     location: str | None = None
+    optional: str | None = None  # the unstarred keyword of a paired search
 
 
 def _clean_locations(locations: list[str] | None) -> list[str]:
@@ -104,28 +106,34 @@ def _clean_locations(locations: list[str] | None) -> list[str]:
 
 
 def plan_searches(
-    keywords: list[str], locations: list[str] | None, cfg: WebConfig
+    keywords: list[str], locations: list[str] | None, cfg: WebConfig, pairs: list[kwm.Pair] | None = None
 ) -> tuple[list[PlannedSearch], int]:
-    """(searches to run, how many were possible before the cap). Order: phrasing rank (each
-    lead type's 1st phrasing, then each one's 2nd ...), then location, then lead type, then
-    keyword. So a cap cuts the least important searches, every location gets all three lead
-    types before the next location, and every keyword gets the same phrasings."""
+    """(searches to run, how many were possible before the cap). Every starred keyword's
+    searches come first, then the unstarred `pairs` ('Dynamics 365 Business Central'), so the
+    cap cuts paired searches before any starred one. Within each group the order is phrasing
+    rank (each lead type's 1st phrasing, then each one's 2nd ...), then location, then lead
+    type, then keyword: a cap cuts the least important searches, every location gets all
+    three lead types before the next location, and every keyword gets the same phrasings."""
     depth = max((len(v) for v in cfg.phrasings.values()), default=0)
     locs: list[str | None] = list(_clean_locations(locations)) or [None]
     plan: list[PlannedSearch] = []
     seen: set[str] = set()
-    for i in range(depth):
-        rank = [(t, cfg.phrasings[t][i]) for t in LEAD_TYPES if i < len(cfg.phrasings.get(t, []))]
-        for loc in locs:
-            for lead_type, phrasing in rank:
-                for kw in keywords:
-                    q = re.sub(
-                        r"\s+", " ", phrasing.format(kw=kwm.canonical(kw), loc=loc or "")
-                    ).strip()
-                    if q.lower() in seen:  # 'dynamic 365' and 'D365' starred together search once
-                        continue
-                    seen.add(q.lower())
-                    plan.append(PlannedSearch(kw, lead_type, q, loc))
+    # (starred keyword, unstarred keyword or None, the {kw} text)
+    groups = [
+        [(kw, None, kwm.canonical(kw)) for kw in keywords],
+        [(p.starred, p.optional, p.query) for p in pairs or []],
+    ]
+    for terms in groups:
+        for i in range(depth):
+            rank = [(t, cfg.phrasings[t][i]) for t in LEAD_TYPES if i < len(cfg.phrasings.get(t, []))]
+            for loc in locs:
+                for lead_type, phrasing in rank:
+                    for kw, optional, text in terms:
+                        q = re.sub(r"\s+", " ", phrasing.format(kw=text, loc=loc or "")).strip()
+                        if q.lower() in seen:  # 'dynamic 365' and 'D365' starred together search once
+                            continue
+                        seen.add(q.lower())
+                        plan.append(PlannedSearch(kw, lead_type, q, loc, optional))
     return plan[: max(cfg.max_searches, 0)], len(plan)
 
 
@@ -221,6 +229,7 @@ class Candidate:
     lead_types: list[str]  # lead types of the phrasings that found it
     queries: list[str]
     route: str | None = None  # official extractor type, when the link is an official notice
+    optional: list[str] = field(default_factory=list)  # unstarred keywords whose paired search found it
 
     @property
     def text(self) -> str:
@@ -321,14 +330,21 @@ async def discover(
     report: Any,
     progress: Any,
     client: LangSearch | None = None,
+    *,
+    optional: list[str] | None = None,
 ) -> tuple[list[SourceSpec], dict[str, list[str]]]:
     """Steps 1-5. Returns the pages to read and, per URL, the starred keywords it mentions.
     Fills `report.web` and appends one `report.searches` entry per LangSearch call.
-    `locations=None` uses the configured default (UAE); `[]` searches without a location."""
+    `locations=None` uses the configured default (UAE); `[]` searches without a location.
+    `optional` (unstarred keywords) adds paired searches after the starred ones, inside the
+    same cap; a page they found carries them in `hint["found_optional"]`."""
+    from app.dynamic365.search import load_pair_config
+
     cfg = load_config()
     if locations is None:
         locations = cfg.default_locations
-    plan, possible = plan_searches(keywords, locations, cfg)
+    pairs = kwm.pairs(keywords, optional or [], load_pair_config().max_pair_searches) if optional else []
+    plan, possible = plan_searches(keywords, locations, cfg, pairs)
     web: dict[str, Any] = {
         "planned": possible,
         "run": 0,
@@ -363,6 +379,8 @@ async def discover(
             "lead_type": ps.lead_type,
             "location": ps.location,
         }
+        if ps.optional:
+            entry["optional"] = ps.optional
         try:
             hits = await client.search(ps.query)
         except LangSearchError as e:
@@ -386,10 +404,13 @@ async def discover(
                     [ps.lead_type],
                     [ps.query],
                     official_route(h.url),
+                    [ps.optional] if ps.optional else [],
                 )
             else:
                 c.lead_types = list(dict.fromkeys([*c.lead_types, ps.lead_type]))
                 c.queries.append(ps.query)
+                if ps.optional and ps.optional not in c.optional:
+                    c.optional.append(ps.optional)
     web["unique"] = len(pool)
 
     sellers = await seller_domains()
@@ -459,6 +480,7 @@ def _spec(c: Candidate, lead_type: str, organisation: str | None, evidence: str 
             "evidence": evidence,
             "queries": c.queries[:3],
             "domain": c.hit.domain,
+            **({"found_optional": list(c.optional)} if c.optional else {}),
         },
     )
 

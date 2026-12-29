@@ -1158,20 +1158,26 @@ export function getD365Connections() {
 }
 
 /** GET /dynamic365/requests — every lead as a table row, best match first. With `keywords`,
- * only rows matching one of them (each tagged with `keyword`); with `sources`, only those channels. */
-export function getD365Requests({ keywords = [], sources = [] } = {}) {
-  return request(`/dynamic365/requests${listQs({ keywords, sources })}`);
+ * only rows matching one of them (each tagged with `keyword` / `matchedKeywords`); with
+ * `sources`, only those channels. `also` (unstarred keywords) never filters: each row's
+ * `alsoKeywords` lists the ones its text also mentions. */
+export function getD365Requests({ keywords = [], sources = [], also = [] } = {}) {
+  return request(`/dynamic365/requests${listQs({ keywords, sources, also })}`);
 }
 
-/** POST /dynamic365/runs — start a background crawl { keywords, sources, fresh, locations }.
- * `locations` (web search only) is added to its search phrasings; leave it undefined for the
- * server's default (United Arab Emirates), [] for no location. Returns the run
- * ({ id, status, done, total, current, report, error, … }). 409 while another run is active —
- * the body's `detail.run` is that run, so the caller can follow it instead. */
-export function startD365Run({ keywords, sources, fresh = true, locations }) {
+/** POST /dynamic365/runs — start a background crawl { keywords, optional_keywords, sources,
+ * fresh, locations }. `keywords` are the starred ones (a lead must mention one);
+ * `optionalKeywords` (unstarred) are searched too, paired with a starred keyword, and never
+ * required. `locations` (web search only) is added to its search phrasings; leave it
+ * undefined for the server's default (United Arab Emirates), [] for no location. Returns the
+ * run ({ id, status, done, total, current, report, error, … }). 409 while another run is
+ * active — the body's `detail.run` is that run, so the caller can follow it instead. */
+export function startD365Run({ keywords, optionalKeywords = [], sources, fresh = true, locations }) {
   return request("/dynamic365/runs", {
     method: "POST",
-    body: JSON.stringify({ keywords, sources, fresh, ...(locations ? { locations } : {}) }),
+    body: JSON.stringify({
+      keywords, optional_keywords: optionalKeywords, sources, fresh, ...(locations ? { locations } : {}),
+    }),
   });
 }
 

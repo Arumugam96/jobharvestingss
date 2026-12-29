@@ -66,6 +66,10 @@ class Tender(SQLModel, table=True):
     # Keywords whose site search found this row (accumulated by db.upsert across runs);
     # empty for rows that only came from the configured sources.yaml pages.
     search_keywords: list[str] = Field(default_factory=list, sa_column=Column(JSON))
+    # Unstarred keywords whose (paired) search found this row, accumulated like search_keywords.
+    # Never decides what is saved; it makes the keyword's table tag "strong" when the row's text
+    # also mentions it (pipeline.optional_strength).
+    optional_keywords: list[str] = Field(default_factory=list, sa_column=Column(JSON))
     raw: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
     fetched_at: datetime = Field(default_factory=_now, sa_column=_tz_column())
 
@@ -99,6 +103,7 @@ class Signal(SQLModel, table=True):
 
     extraction_method: str = "rules"
     search_keywords: list[str] = Field(default_factory=list, sa_column=Column(JSON))  # see Tender
+    optional_keywords: list[str] = Field(default_factory=list, sa_column=Column(JSON))  # see Tender
     raw: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
     fetched_at: datetime = Field(default_factory=_now, sa_column=_tz_column())
 

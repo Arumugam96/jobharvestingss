@@ -35,6 +35,7 @@ from urllib.parse import quote, urljoin
 import yaml
 from bs4 import BeautifulSoup
 
+from app.dynamic365 import keywords as kwm
 from app.dynamic365 import llm
 from app.dynamic365.config import get_settings
 from app.dynamic365.extractors.base import ExtractContext
@@ -56,6 +57,48 @@ def load_searches(path: Path | None = None) -> dict[str, dict[str, Any]]:
     path = path or get_settings().sources_file
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     return {cid: entry for cid, entry in (data.get("searches") or {}).items() if (entry or {}).get("url")}
+
+
+@dataclass(frozen=True)
+class PairConfig:
+    max_pair_searches: int = 6  # paired / unstarred searches per site per run
+    max_tags: int = 3  # keyword tags shown per lead in the table
+
+
+def load_pair_config(path: Path | None = None) -> PairConfig:
+    """sources.yaml `keyword_pairs` (how unstarred keywords are searched and tagged)."""
+    path = path or get_settings().sources_file
+    data = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("keyword_pairs") or {}
+    return PairConfig(
+        max_pair_searches=max(int(data.get("max_pair_searches", 6)), 0),
+        max_tags=max(int(data.get("max_tags", 3)), 1),
+    )
+
+
+@dataclass(frozen=True)
+class SiteQuery:
+    """One search on a site: a starred keyword alone, a starred + unstarred pair, or (for sites
+    with one page per subject) an unstarred keyword alone."""
+
+    query: str  # what is typed into the site's search
+    keyword: str  # the starred keyword it is for; an unstarred-alone search: the unstarred one
+    optional: str | None = None  # the unstarred keyword, when there is one
+
+    @property
+    def label(self) -> str:
+        return f"{self.keyword} + {self.optional}" if self.optional and self.keyword != self.optional else self.keyword
+
+
+def site_queries(starred: list[str], optional: list[str], cs: "ChannelSearch", max_pairs: int) -> list[SiteQuery]:
+    """The searches one site runs: every starred keyword as typed (as before), then up to
+    `max_pairs` searches for the unstarred keywords: paired with a starred keyword, or alone on
+    a site that keys its pages by subject (`cs.pairs` False: Economic Times topic pages)."""
+    out = [SiteQuery(k, k) for k in starred]
+    if cs.pairs:
+        out += [SiteQuery(p.query, p.starred, p.optional) for p in kwm.pairs(starred, optional, max_pairs)]
+    else:
+        out += [SiteQuery(o, o, o) for o in kwm.optional_terms(starred, optional)[: max(max_pairs, 0)]]
+    return out
 
 
 def search_url(channel_id: str) -> str:
@@ -94,6 +137,9 @@ class ChannelSearch:
     # False: the search returns a listing page whose items the extractor judges itself
     # (Economic Times topic page -> news_et asks the LLM per article).
     llm_judged: bool = True
+    # False: the site has one page per subject (ET /topic/<slug>), so a two-keyword query finds
+    # nothing; unstarred keywords are searched alone there instead of paired.
+    pairs: bool = True
 
 
 def candidate_pool(limit: int) -> int:
@@ -264,7 +310,9 @@ async def search_economic_times(keyword: str, ctx: ExtractContext, limit: int) -
 CHANNEL_SEARCH: dict[str, ChannelSearch] = {
     "contracts-finder": ChannelSearch("uk_tender_cf", "uk_renewal", "UK", search_contracts_finder),
     "find-a-tender": ChannelSearch("uk_tender_fts", "uk_renewal", "UK", search_find_a_tender),
-    "economic-times": ChannelSearch("et_news", "market_insights", "IN", search_economic_times, llm_judged=False),
+    "economic-times": ChannelSearch(
+        "et_news", "market_insights", "IN", search_economic_times, llm_judged=False, pairs=False
+    ),
     "dynamics-community": ChannelSearch("forum_post", "intent", None, search_dynamics_community),
 }
 

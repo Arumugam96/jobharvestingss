@@ -22,13 +22,14 @@ from urllib.parse import urlparse
 from sqlmodel import select
 
 from app.dynamic365.config import get_settings
-from app.dynamic365.db import session_scope
+from app.dynamic365.db import merge_keywords, session_scope
 from app.dynamic365.extractors.base import SourceSpec
 from app.dynamic365.models import Signal, Tender
 from app.dynamic365 import sam, web
-from app.dynamic365.pipeline import ingest
+from app.dynamic365 import keywords as kwm
+from app.dynamic365.pipeline import ingest, tag_keywords
 from app.dynamic365.scoring import score_signal, score_tender
-from app.dynamic365.search import SAM_CHANNEL, WEB_CHANNEL, load_searches, searchable
+from app.dynamic365.search import SAM_CHANNEL, WEB_CHANNEL, load_pair_config, load_searches, searchable
 
 log = logging.getLogger(__name__)
 
@@ -85,6 +86,7 @@ async def connections() -> list[dict[str, Any]]:
     """The searchable channels (a searcher in search.py and a URL in sources.yaml), grouped for
     the Connections picker. Channels without a keyword search are not offered."""
     searches = load_searches()
+    max_pairs = load_pair_config().max_pair_searches
     groups: dict[str, list[dict[str, Any]]] = {}
     for cid, ch in CHANNELS.items():
         if not searchable(cid):
@@ -97,6 +99,9 @@ async def connections() -> list[dict[str, Any]]:
             "searchable": True,
             "search_url": searches[cid]["url"],
             "search_method": searches[cid].get("method"),
+            # extra searches for unstarred keywords per run: SAM.gov makes none; web search's
+            # paired searches share its max_searches
+            "max_pair_searches": 0 if cid == SAM_CHANNEL else max_pairs,
         }
         if cid == WEB_CHANNEL:
             cfg = web.load_config()
@@ -131,6 +136,7 @@ class Run:
     fresh: bool
     total: int
     locations: list[str] | None = None  # web search only; None = the configured default
+    optional_keywords: list[str] = field(default_factory=list)  # unstarred: searched paired, never required
     status: str = "running"  # running | done | failed
     done: int = 0
     current: str | None = None
@@ -152,6 +158,7 @@ class RunBusy(Exception):
 _runs: dict[str, Run] = {}
 _tasks: set[asyncio.Task] = set()
 _MAX_KEPT = 20
+MAX_RUN_KEYWORDS = 25  # starred + unstarred per run (the page caps its pills at the same number)
 
 
 def list_runs() -> list[Run]:
@@ -167,15 +174,24 @@ def active_run() -> Run | None:
 
 
 def start_run(
-    keywords: list[str], channel_ids: list[str], fresh: bool = True, locations: list[str] | None = None
+    keywords: list[str],
+    channel_ids: list[str],
+    fresh: bool = True,
+    locations: list[str] | None = None,
+    optional_keywords: list[str] | None = None,
 ) -> Run:
     """Start a background run: each selected channel's site is searched for each keyword
     (only searchable channels are allowed); web search also uses `locations` (None = the
-    configured default, [] = no location). Raises RunBusy / ValueError."""
+    configured default, [] = no location). `optional_keywords` (unstarred) are searched too,
+    paired with the starred ones; a lead still has to mention a starred keyword to be saved.
+    Raises RunBusy / ValueError."""
     types_for(channel_ids)  # validate first: a bad request is a 422 even while busy
     keywords = [k.strip() for k in keywords if k.strip()]
     if not keywords:
         raise ValueError("enter at least one keyword: only keyword searches are run")
+    optional = kwm.optional_terms(keywords, optional_keywords or [])
+    if len(keywords) + len(optional) > MAX_RUN_KEYWORDS:
+        raise ValueError(f"a search takes at most {MAX_RUN_KEYWORDS} keywords, starred and unstarred together")
     unsearchable = [CHANNELS[c]["name"] for c in channel_ids if not searchable(c)]
     if unsearchable:
         raise ValueError(f"no keyword search for: {', '.join(unsearchable)}")
@@ -186,7 +202,7 @@ def start_run(
     if locations is None and WEB_CHANNEL in channel_ids:
         locations = web.load_config().default_locations
     run = Run(id=uuid.uuid4().hex[:12], keywords=keywords, sources=channel_ids, fresh=fresh, total=0,
-              locations=locations if WEB_CHANNEL in channel_ids else None)
+              locations=locations if WEB_CHANNEL in channel_ids else None, optional_keywords=optional)
 
     def on_progress(event: str, spec: SourceSpec | None = None, **info: Any) -> None:
         if event == "searching":
@@ -205,6 +221,7 @@ def start_run(
             report = await ingest(
                 keywords=keywords, channels=channel_ids, fresh=fresh, on_progress=on_progress,
                 locations=locations, channel_names={c: CHANNELS[c]["name"] for c in channel_ids},
+                optional_keywords=optional,
             )
             run.report = report.__dict__
             run.status = "done"
@@ -331,34 +348,59 @@ def _signal_row(s: Signal, today: date) -> dict[str, Any]:
     }
 
 
-async def requests(keywords: list[str] | None = None, channel_ids: list[str] | None = None) -> list[dict[str, Any]]:
+def _tags(lead: Tender | Signal, matched: list[str], also: list[str], max_tags: int) -> list[dict[str, Any]]:
+    """The keyword tags a row shows, most relevant first, at most `max_tags`: the starred
+    keywords that found it, then unstarred ones by strength (pipeline.optional_strength:
+    strong = its search found the lead or it is in the title; medium = mentioned at least
+    twice or in the quoted evidence; a single passing mention gets no tag). Unstarred
+    candidates: the page's current unstarred pills (`also`) and the ones whose paired search
+    found the lead (saved on it), so a lead keeps its tags with no pills typed."""
+    found = list(lead.optional_keywords or [])
+    candidates = merge_keywords(also, found)
+    picked = tag_keywords(lead, candidates, shown=matched, found=found) if candidates else []
+    tags = [{"keyword": k, "starred": True, "strength": "strong"} for k in matched]
+    tags += [{"keyword": k, "starred": False, "strength": st} for k, st in picked]
+    return tags[:max_tags]
+
+
+async def requests(
+    keywords: list[str] | None = None,
+    channel_ids: list[str] | None = None,
+    also: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """All leads as table rows, best first. With `keywords`, only the rows a site search for
     one of them found (`search_keywords`, case-insensitive) — the result of "Run search",
     not a text filter over everything saved. With `channel_ids`, only rows from those channels.
     Each row carries `keyword` (the first requested keyword that found it, else the first
-    keyword that ever found it) and `keywords` (all of them)."""
+    keyword that ever found it), `keywords` (every keyword that ever found it) and
+    `matchedKeywords` (the requested ones that found it; all of them without `keywords`).
+
+    `also` (the page's unstarred keywords) never filters or reorders rows. Each row gets
+    `tags` ([{keyword, starred, strength}], the most relevant few, see `_tags`) and
+    `alsoKeywords` (the unstarred keywords among them)."""
     wanted = {k.strip().lower(): k.strip() for k in (keywords or []) if k.strip()}
+    optional = merge_keywords([k for k in (also or []) if k.strip()])
+    max_tags = load_pair_config().max_tags
     types = types_for(channel_ids) if channel_ids else None
     today = date.today()
     async with session_scope() as session:
         tenders = (await session.exec(select(Tender))).all()
         signals = (await session.exec(select(Signal))).all()
-    pairs: list[tuple[dict[str, Any], list[str]]] = []
-    pairs += [
-        (_tender_row(t, today), t.search_keywords or [])
-        for t in tenders
-        if (types is None or t.source_type in types) and is_live_tender(t, today)
+    leads: list[Tender | Signal] = [
+        t for t in tenders if (types is None or t.source_type in types) and is_live_tender(t, today)
     ]
-    pairs += [(_signal_row(s, today), s.search_keywords or []) for s in signals if types is None or s.source_type in types]
+    leads += [s for s in signals if types is None or s.source_type in types]
     out = []
-    for row, found_by in pairs:
-        if wanted:
-            kw = next((k for k in found_by if k.lower() in wanted), None)
-            if kw is None:
-                continue
-        else:
-            kw = found_by[0] if found_by else None
-        row["keyword"] = kw
+    for lead in leads:
+        found_by = lead.search_keywords or []
+        matched = [k for k in found_by if k.lower() in wanted] if wanted else list(found_by)
+        if wanted and not matched:
+            continue
+        row = _tender_row(lead, today) if isinstance(lead, Tender) else _signal_row(lead, today)
+        row["keyword"] = matched[0] if matched else None
         row["keywords"] = found_by
+        row["matchedKeywords"] = matched
+        row["tags"] = _tags(lead, matched, optional, max_tags)
+        row["alsoKeywords"] = [t["keyword"] for t in row["tags"] if not t["starred"]]
         out.append(row)
     return sorted(out, key=lambda r: r["match"], reverse=True)

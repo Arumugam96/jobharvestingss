@@ -7,8 +7,8 @@ only; the SPA page is /dynamic-360). nginx forwards /dynamic365/ via its API all
 Page endpoints
 ──────────────
 GET  /dynamic365/connections        channels for the Connections picker
-GET  /dynamic365/requests           leads as table rows (?keywords=&sources=)
-POST /dynamic365/runs               start a background keyword search {keywords, sources}
+GET  /dynamic365/requests           leads as table rows (?keywords=&sources=&also=)
+POST /dynamic365/runs               start a background keyword search {keywords, optional_keywords, sources}
 GET  /dynamic365/runs[/{id}]        poll runs
 POST /dynamic365/leads/{kind}/{id}/outreach   draft a first email
 
@@ -56,7 +56,12 @@ def _signal_out(s: Signal, today: date | None = None) -> dict[str, Any]:
 
 
 class RunRequest(BaseModel):
-    keywords: list[str] = Field(default_factory=list, max_length=25)
+    keywords: list[str] = Field(default_factory=list, max_length=25, description="Starred: a lead must mention one")
+    optional_keywords: list[str] = Field(
+        default_factory=list, max_length=25,
+        description="Unstarred: also searched, paired with a starred keyword; never required. "
+                    "At most 25 keywords in all.",
+    )
     sources: list[str] = Field(..., min_length=1, description="Channel ids from GET /connections")
     fresh: bool = Field(True, description="Bypass the Crawl4AI cache so every run re-fetches the pages")
     locations: list[str] | None = Field(
@@ -78,6 +83,7 @@ async def start_run(body: RunRequest) -> dict[str, Any]:
         run = discovery.start_run(
             [k.strip() for k in body.keywords if k.strip()], body.sources, body.fresh,
             [loc.strip() for loc in body.locations if loc.strip()] if body.locations is not None else None,
+            body.optional_keywords,
         )
     except discovery.RunBusy as e:
         raise HTTPException(409, jsonable_encoder({"message": str(e), "run": e.run.out()})) from e
@@ -103,9 +109,14 @@ async def get_run(run_id: str) -> dict[str, Any]:
 async def list_requests(
     keywords: list[str] = Query(default_factory=list, description="Only rows matching one of these"),
     sources: list[str] = Query(default_factory=list, description="Only rows from these channel ids"),
+    also: list[str] = Query(
+        default_factory=list,
+        max_length=25,
+        description="Unstarred keywords: never filter rows, only tag each with the ones it mentions",
+    ),
 ) -> list[dict[str, Any]]:
     try:
-        return await discovery.requests(keywords, sources or None)
+        return await discovery.requests(keywords, sources or None, also)
     except ValueError as e:
         raise HTTPException(422, str(e)) from e
 

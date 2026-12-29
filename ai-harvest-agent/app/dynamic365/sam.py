@@ -11,7 +11,8 @@ Every call counts against the key's daily limit (SAM.gov: as low as 10/day witho
   1. one title search per starred keyword (canonical spelling), open notices of the last year;
   2. one pull per NAICS code, open notices posted in the last `posted_days`;
   3. with the calls left: descriptions of pulled notices whose title looks like ERP / CRM /
-     Microsoft work (`title_hints`, strongest first), checked for the keyword.
+     Microsoft work (`title_hints`, strongest first), checked for the keyword. Notices whose
+     title mentions an unstarred keyword are read first; unstarred keywords add no calls.
 A notice is kept only when its title or description mentions a starred keyword (keywords.py),
 it is one of `notice_types`, and its response deadline is still ahead. Unchecked notices are
 counted in the report, never saved unchecked. HTTP 429 stops SAM.gov for the run with an error.
@@ -188,8 +189,13 @@ async def discover(
     report: Any,
     progress: Any,
     client: SamClient | None = None,
+    *,
+    optional: list[str] | None = None,
 ) -> tuple[list[SourceSpec], dict[str, list[str]]]:
-    """Steps 1-3 (see the module docstring). Fills `report.sam` and `report.searches`."""
+    """Steps 1-3 (see the module docstring). Fills `report.sam` and `report.searches`.
+    `optional` (unstarred keywords) costs no calls: pulled notices whose title mentions one get
+    their description read before the `title_hints` ones. A notice is still kept only when it
+    mentions a starred keyword."""
     cfg = load_config()
     today = date.today()
     sam: dict[str, Any] = {
@@ -305,7 +311,10 @@ async def discover(
         if mentioned:
             keep[nid] = mentioned
             continue
-        rank = _hint_rank(r.get("title") or "", cfg.title_hints)
+        # an unstarred keyword in the title outranks every generic title hint
+        rank = -1 if kwm.matched_keywords(optional or [], r.get("title") or "") else _hint_rank(
+            r.get("title") or "", cfg.title_hints
+        )
         if rank is None:
             drop("title not about ERP / CRM / Microsoft work")
         else:
