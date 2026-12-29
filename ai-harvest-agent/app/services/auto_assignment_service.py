@@ -172,13 +172,15 @@ def _flagged_feed_lead():
 
 def _eligible_stmt(include_flagged_feed: bool = False):
     """Base SELECT (id, tenant_id, source) of unassigned, non-Demand jobs with ≥1 email
-    or phone — minus flagged LinkedIn Feed leads unless ``include_flagged_feed``."""
+    or phone, never rejected by an admin — minus flagged LinkedIn Feed leads unless
+    ``include_flagged_feed``."""
     presence = _contact_presence_exprs()
     stmt = (
         select(ScrapedJobORM.id, ScrapedJobORM.tenant_id, ScrapedJobORM.source)
         .select_from(ScrapedJobORM)
         .outerjoin(RecruiterORM, ScrapedJobORM.recruiter_id == RecruiterORM.id)
-        .where(_unassigned(), _not_demand_job(), or_(presence["email"], presence["mobile"]))
+        .where(_unassigned(), _not_demand_job(), or_(presence["email"], presence["mobile"]),
+               ScrapedJobORM.rejected_at.is_(None))
     )
     if not include_flagged_feed:
         stmt = stmt.where(not_(_flagged_feed_lead()))

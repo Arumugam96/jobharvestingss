@@ -2,12 +2,12 @@ import React, { useState, useEffect, useCallback, useRef } from "react";
 import DOMPurify from "dompurify";
 import EmailComposeModal from "./components/EmailComposeModal";
 import LinkedInMessageModal from "./components/LinkedInMessageModal";
-import { getOutreachStatus, getJobOutreachDetail, runJobResdexSearch, openLoginRequired, ApiError } from "./api";
+import { getOutreachStatus, getJobOutreachDetail, runJobResdexSearch, openLoginRequired, ApiError, unassignJob, rejectFeedLead, restoreFeedLead } from "./api";
 import LiveBrowserView from "./components/LiveBrowserView";
 import { ContactTimeline } from "./components/ContactHistory";
 import { InheritedCallLine } from "./components/PhoneVerify";
 import { FeedStatusPill } from "./components/ui";
-import { useCurrentUserEmail, isAssignedToOther } from "./components/AssignJob";
+import AssignJobModal, { AssignJobStyles, AssignCell, AssignToLeadModal, useCurrentUserEmail, isAssignedToOther } from "./components/AssignJob";
 import { useTenant } from "./TenantContext";
 import { GLASS, GLASS_BTN, PAGE_BG, GLASS_FALLBACK } from "./theme";
 import { copyText } from "./lib/clipboard";
@@ -43,7 +43,10 @@ import {
   Laptop,
   Tags,
   Loader2,
+  XCircle,
 } from "lucide-react";
+
+const FEED_SOURCE = "LinkedIn Feed";
 
 /** Inline WhatsApp glyph (lucide has none); inherits currentColor. */
 const WhatsAppIcon = ({ size = 16 }) => (
@@ -785,8 +788,50 @@ function JobDetailsView({ job = {}, onBack = () => {}, onEdit }) {
   // that arrive via navigation state) with a banner and inert outreach actions.
   // Admins are exempt from the lock (the backend lets them through too).
   const myEmail = useCurrentUserEmail();
-  const { isAdmin } = useTenant();
-  const assignedTo = job.assignedTo || job.assigned_to || null;
+  const { isAdmin, features = {} } = useTenant();
+  // LinkedIn Feed leads get the table's assignment controls here too: Self-assign
+  // for everyone, plus "Assign to BL" for admins while feed round-robin is off.
+  const isFeed = job.source === FEED_SOURCE;
+  const feedAdminAssign = isFeed && isAdmin && features.feedAdminAssign === true;
+  // Local assignment after Self-assign / Assign to BL / unassign here
+  // (undefined = use the job's own).
+  const [assignOverride, setAssignOverride] = useState(undefined);
+  useEffect(() => { setAssignOverride(undefined); }, [job.id]);
+  const assignedTo = assignOverride !== undefined
+    ? assignOverride
+    : (job.assignedTo || job.assigned_to || null);
+  const [assignModal, setAssignModal] = useState("");   // "" | "self" | "lead"
+  const [assignError, setAssignError] = useState("");
+  const assignJobRef = { id: job.id, title: job.jobTitle, company: job.company };
+  /** Admin: unassign someone else's lead (same as the table's chip click). */
+  const releaseAssignment = async () => {
+    if (!window.confirm(`Unassign "${job.jobTitle}" from ${assignedTo?.name || "its owner"}? It goes back to the unassigned pool.`)) return;
+    setAssignError("");
+    try {
+      await unassignJob(job.id);
+      setAssignOverride(null);
+    } catch (err) {
+      setAssignError(err?.message || "Couldn't unassign this lead.");
+    }
+  };
+  // Admin "Reject" after review: the lead is kept but hidden from Harvested Jobs.
+  const [rejected, setRejected] = useState(job.rejected || null);
+  useEffect(() => { setRejected(job.rejected || null); }, [job.id, job.rejected]);
+  const [rejectBusy, setRejectBusy] = useState(false);
+  const [rejectError, setRejectError] = useState("");
+  /** Reject (true) or restore (false) this LinkedIn Feed lead. */
+  const setLeadRejected = async (reject) => {
+    setRejectBusy(true);
+    setRejectError("");
+    try {
+      const res = await (reject ? rejectFeedLead(job.id) : restoreFeedLead(job.id));
+      setRejected(reject ? (res?.rejected || { name: "you", rejected_at: new Date().toISOString() }) : null);
+    } catch (err) {
+      setRejectError(err?.message || `Couldn't ${reject ? "reject" : "restore"} this lead.`);
+    } finally {
+      setRejectBusy(false);
+    }
+  };
   const [lockMsg, setLockMsg] = useState("");
   // Bumped after a call is logged from a phone shield so the call history re-fetches.
   const [callsKey, setCallsKey] = useState(0);
@@ -911,13 +956,36 @@ function JobDetailsView({ job = {}, onBack = () => {}, onEdit }) {
   return (
     <div className="ha-page" role="region" aria-label="Job details">
       <style>{styles}</style>
+      {isFeed && <AssignJobStyles />}
+      {assignModal === "self" && (
+        <AssignJobModal job={assignJobRef} assignedTo={assignedTo}
+          onChange={(next) => setAssignOverride(next)} onClose={() => setAssignModal("")} />
+      )}
+      {assignModal === "lead" && (
+        <AssignToLeadModal job={assignJobRef} assignedTo={assignedTo}
+          onChange={(next) => setAssignOverride(next)} onClose={() => setAssignModal("")} />
+      )}
 
       <div className="ha-container">
         <div className="ha-topbar">
           <button className="ha-back" onClick={onBack}>
             <ArrowLeft size={16} /> Back
           </button>
-          <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+          <div className="ha-topbar-actions">
+            {isFeed && job.id && (
+              <div className="ha-assign">
+                <AssignCell assignedTo={assignedTo} myEmail={myEmail} isAdmin={isAdmin}
+                  onOpen={() => setAssignModal("self")}
+                  onRelease={isAdmin && assignedTo ? releaseAssignment : undefined}
+                  onAssignToLead={feedAdminAssign && !rejected ? () => setAssignModal("lead") : undefined} />
+              </div>
+            )}
+            {isFeed && isAdmin && job.id && !rejected && (
+              <button type="button" className="ha-reject-btn" onClick={() => setLeadRejected(true)} disabled={rejectBusy}
+                title="Reject this lead after review. It is kept but hidden from Harvested Jobs; you can undo it.">
+                <XCircle size={15} /> {rejectBusy ? "Rejecting…" : "Reject"}
+              </button>
+            )}
             {onEdit && (
               <button className="ha-edit-btn" onClick={onEdit}>
                 Edit
@@ -930,6 +998,26 @@ function JobDetailsView({ job = {}, onBack = () => {}, onEdit }) {
             )}
           </div>
         </div>
+
+        {(assignError || rejectError) && (
+          <div className="ha-action-error" role="alert">{assignError || rejectError}</div>
+        )}
+        {isFeed && rejected && (
+          <div className="ha-reject-banner" role="status">
+            <span>
+              <XCircle size={15} style={{ flex: "none", verticalAlign: "-3px" }} />{" "}
+              <b>Rejected</b>
+              {rejected.name ? ` by ${rejected.name}` : ""}
+              {rejected.rejected_at ? ` on ${new Date(rejected.rejected_at).toLocaleDateString(undefined, { dateStyle: "medium" })}` : ""}.
+              {" "}This lead is hidden from Harvested Jobs; the Review filter's “Rejected by admin” shows it.
+            </span>
+            {isAdmin && (
+              <button type="button" className="ha-restore-btn" onClick={() => setLeadRejected(false)} disabled={rejectBusy}>
+                {rejectBusy ? "Restoring…" : "Undo reject"}
+              </button>
+            )}
+          </div>
+        )}
 
         {locked && (
           <div className="ha-lock-banner" role="status">
@@ -946,8 +1034,16 @@ function JobDetailsView({ job = {}, onBack = () => {}, onEdit }) {
                 <Building2 size={15} /> {job.company}
               </span>
             )}
+            {isFeed && job.feedStatus && (
+              <FeedStatusPill status={job.feedStatus} reason={job.filterReason} />
+            )}
           </div>
           <h1 className="ha-title">{job.jobTitle}</h1>
+          {isFeed && job.passedFilter === false && job.filterReason && (
+            <div className="ha-flagline" title={job.filterReason}>
+              {job.filterReason.split(" — ")[0].replace(/^Would be dropped:\s*/i, "")}
+            </div>
+          )}
           <div className="ha-chips">
             <span className="ha-chip"><MapPin size={14} /> {job.location || "—"}</span>
             <span className="ha-chip"><Briefcase size={14} /> {job.jobType || "—"}</span>
@@ -1284,7 +1380,24 @@ const styles = `
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
   .ha-container { max-width: 1280px; margin: 0 auto; padding: 22px 32px 48px; }
 
-  .ha-topbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+  .ha-topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; }
+  .ha-topbar-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+  .ha-assign .ajm-stack { flex-direction: row; align-items: center; }
+  .ha-reject-btn { display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+    ${GLASS_BTN} color: #B91C1C; border-color: #FCA5A5;
+    font-size: 13px; font-weight: 600; padding: 8px 14px; border-radius: 8px; }
+  .ha-reject-btn:hover { background: #FEF2F2; }
+  .ha-reject-btn:disabled { opacity: .6; cursor: default; }
+  .ha-reject-btn:focus-visible, .ha-restore-btn:focus-visible { outline: 2px solid #2563EB; outline-offset: 1px; }
+  .ha-reject-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    margin-bottom: 14px; padding: 10px 14px; border-radius: 10px;
+    background: #FEF2F2; border: 1px solid #FCA5A5; color: #7F1D1D; font-size: 13px; }
+  .ha-restore-btn { cursor: pointer; background: #fff; border: 1px solid #FCA5A5; color: #B91C1C;
+    font-size: 12.5px; font-weight: 600; padding: 6px 12px; border-radius: 8px; }
+  .ha-restore-btn:disabled { opacity: .6; cursor: default; }
+  .ha-action-error { margin-bottom: 12px; font-size: 12.5px; color: #B91C1C; font-weight: 600; }
+  .ha-flagline { margin: -10px 0 14px; width: fit-content; max-width: 100%; font-size: 13px; color: #B45309;
+    background: #FFFBEB; border: 1px solid #FDE68A; border-radius: 8px; padding: 5px 10px; }
   .ha-lock-banner { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; padding: 10px 14px;
     border-radius: 10px; background: #FFFBEB; border: 1px solid #FCD34D; color: #92400E; font-size: 13px; font-weight: 600; }
   .ha-back { display: inline-flex; align-items: center; gap: 7px; cursor: pointer;

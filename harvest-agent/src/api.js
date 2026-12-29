@@ -264,10 +264,16 @@ export function assignJob(jobId, note = "") {
   });
 }
 
-/** DELETE /jobs/{id} — admin: permanently delete a LinkedIn Feed lead after review.
- * Returns { job_id, deleted: true }; 422 for any other source. */
-export function deleteFeedLead(jobId) {
-  return request(`/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE" });
+/** POST /jobs/{id}/reject — admin: reject a LinkedIn Feed lead after review. The
+ * lead is kept but hidden from Harvested Jobs (GET /jobs?review=rejected lists it).
+ * Returns { job_id, rejected: {email, name, rejected_at} }; 422 for any other source. */
+export function rejectFeedLead(jobId) {
+  return request(`/jobs/${encodeURIComponent(jobId)}/reject`, { method: "POST" });
+}
+
+/** POST /jobs/{id}/restore — admin: undo a rejection. Returns { job_id, rejected: null }. */
+export function restoreFeedLead(jobId) {
+  return request(`/jobs/${encodeURIComponent(jobId)}/restore`, { method: "POST" });
 }
 
 /** POST /jobs/{id}/assign-to — admin: give a LinkedIn Feed lead to a Business Lead

@@ -131,6 +131,15 @@ async def _run_feed_background_impl(
     )
 
     agent = LinkedInFeedAgent(get_settings())
+
+    # Posts an admin already rejected (any run, any tenant) are skipped, not stored again.
+    async def _rejected_urls(db) -> set[str]:
+        await bind_session_all_access(db)
+        return await HarvestRunService(db).rejected_feed_post_urls()
+
+    rejected_urls = await db_read(_rejected_urls) or set()
+    agent.skip_post_urls(rejected_urls)
+    log.info("linkedin_feed_rejected_posts_loaded", count=len(rejected_urls))
     # The run (and its llm_calls) stay with the tenant that started it; each lead is
     # filed under its own market's tenant (_lead_dicts), falling back to this one.
     run_tenant = get_current_tenant_id()

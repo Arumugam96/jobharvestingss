@@ -254,8 +254,14 @@ def _job_filter_conditions(
     (job_not_called_conds). ``review`` = "flagged" keeps rows flagged for a manual
     check (passed_filter false, e.g. LinkedIn Feed staffing firms the size rule
     would drop); "qualified" the rest; a LinkedIn Feed review status
-    (app/core/feed_status.ALL_STATUSES, e.g. "hot_lead") keeps rows with it."""
+    (app/core/feed_status.ALL_STATUSES, e.g. "hot_lead") keeps rows with it.
+    LinkedIn Feed leads an admin rejected are left out unless review = "rejected",
+    which keeps only them."""
     conds: list[Any] = []
+    if review == "rejected":
+        conds.append(ScrapedJobORM.rejected_at.isnot(None))
+    else:
+        conds.append(ScrapedJobORM.rejected_at.is_(None))
     if review == "flagged":
         conds.append(ScrapedJobORM.passed_filter.is_(False))
     elif review == "qualified":
@@ -855,6 +861,18 @@ class HarvestRunService:
             if assign_to_email is not None:
                 await assign_jobs_to_searcher(self._db, job_ids=ids, searcher_email=assign_to_email)
             await auto_assign_jobs(self._db, job_ids=ids)  # Demand rows are excluded here
+
+    async def rejected_feed_post_urls(self) -> set[str]:
+        """Post URLs of LinkedIn Feed leads an admin rejected (any run). A feed run
+        skips these posts, so a rejected post is not stored — or reviewed — again.
+        Tenant scoping is the session's (the feed route binds all-access)."""
+        rows = await self._db.execute(
+            select(ScrapedJobORM.job_url).where(
+                ScrapedJobORM.source == "LinkedIn Feed",
+                ScrapedJobORM.rejected_at.isnot(None),
+            ).distinct()
+        )
+        return {u for (u,) in rows.all() if u}
 
     async def delete_jobs_for_run(self, run_pk: str) -> None:
         """Delete all scraped-job rows for a run. Used by the end-of-run
@@ -1835,6 +1853,16 @@ def open_roles_key(company: str | None) -> str:
     return (company or "").strip().lower()
 
 
+def _rejection_view(job: Any) -> dict[str, Any] | None:
+    """The `rejected` block of a job's API view (admin "Reject" of a LinkedIn Feed
+    lead); None when not rejected."""
+    if getattr(job, "rejected_at", None) is None:
+        return None
+    from app.services.job_assignment_service import rejection_view
+
+    return rejection_view(job)
+
+
 def scraped_job_view(job: ScrapedJobORM) -> dict[str, Any]:
     """Matches the shape of one entry in a combined-JSON file's "jobs" list
     (see frontend_routes.py's _load_all_jobs) — used by GET /jobs so the DB
@@ -1920,6 +1948,8 @@ def scraped_job_view(job: ScrapedJobORM) -> dict[str, Any]:
         "passed_filter":          job.passed_filter,
         "filter_reason":          job.filter_reason,
         "feed_status":            job.feed_status or "",
+        # Admin "Reject" of a LinkedIn Feed lead: {email, name, rejected_at} or None.
+        "rejected":               _rejection_view(job),
         "source":              job.source,
         "job_poster_name":        job.job_poster_name,
         "job_poster_designation": job.job_poster_designation,

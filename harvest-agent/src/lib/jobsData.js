@@ -256,6 +256,8 @@ function mapApiJobFields(j) {
     filterReason: j.filter_reason || "",
     // LinkedIn Feed review status (lib/feedStatus.js); "" for other sources.
     feedStatus: j.feed_status || "",
+    // Admin "Reject" of a LinkedIn Feed lead: {email, name, rejected_at} or null.
+    rejected: j.rejected || null,
     // Self-assignment lock: {email, name, assigned_at, note} or null (unassigned).
     assignedTo: j.assigned_to || null,
     // GET /jobs?called=no&group=contact: the contact's other not-called jobs.
@@ -325,6 +327,10 @@ export function mapJobToDetail(j) {
     passedFilter: j.passedFilter,
     filterReason: j.filterReason || "",
     feedStatus: j.feedStatus || "",
+    rejected: j.rejected || null,
+    // Self-assignment ({email, name, assigned_at, note} or null) — the detail page's
+    // Self-assign / Assign to BL controls (callers may override it).
+    assignedTo: j.assignedTo || null,
   };
 }
 

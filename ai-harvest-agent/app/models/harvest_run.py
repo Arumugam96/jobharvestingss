@@ -173,6 +173,11 @@ class ScrapedJobORM(Base):
     # LLM (hot_lead, warm_lead, vendor_opportunity, …) or set by code (not_processed,
     # staffing_small, …). Empty for every other source.
     feed_status: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    # Admin "Reject" of a LinkedIn Feed lead after review: the row is kept (with the
+    # LLM's decision beside the admin's) but hidden from GET /jobs unless
+    # review=rejected; a later feed run skips the same post. NULL = not rejected.
+    rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rejected_by_email: Mapped[str | None] = mapped_column(Text, nullable=True)
     job_poster_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     # LinkedIn "poster headline" free text — no real length ceiling (scraped
     # values exceed 255 chars), so Text not String(255). Mirrors

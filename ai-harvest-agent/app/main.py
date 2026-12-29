@@ -103,6 +103,9 @@ def _ensure_scraped_jobs_columns(sync_conn) -> None:
         # LinkedIn Feed review status (app/core/feed_status.py); '' for other sources.
         # Mirrored in alembic 0049.
         ("feed_status", "ALTER TABLE scraped_jobs ADD COLUMN feed_status VARCHAR(32) NOT NULL DEFAULT ''"),
+        # Admin "Reject" of a LinkedIn Feed lead (hidden, kept). Mirrored in alembic 0049.
+        ("rejected_at",       f"ALTER TABLE scraped_jobs ADD COLUMN rejected_at {ts_type}"),
+        ("rejected_by_email", "ALTER TABLE scraped_jobs ADD COLUMN rejected_by_email TEXT"),
         ("job_description_html", "ALTER TABLE scraped_jobs ADD COLUMN job_description_html TEXT NOT NULL DEFAULT ''"),
         # LinkedIn Home Feed lead-quality score (0.0–1.0), NULL for every other
         # source. DOUBLE PRECISION has REAL affinity on SQLite, so it's portable.

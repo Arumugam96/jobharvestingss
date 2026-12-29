@@ -11,7 +11,7 @@ import PhoneVerifyModal, {
   callForPhone, outcomeDetailText,
 } from "./PhoneVerify";
 import AssignJobModal, { AssignJobStyles, AssignCell, AssignToLeadModal, useCurrentUserEmail, isAssignedToOther } from "./AssignJob";
-import { getOutreachStatus, getPhoneVerifications, logPhoneCall, getPhoneCallLog, getLatestJobComments, unassignJob, deletePhoneCallLog, deleteFeedLead } from "../api";
+import { getOutreachStatus, getPhoneVerifications, logPhoneCall, getPhoneCallLog, getLatestJobComments, unassignJob, deletePhoneCallLog, rejectFeedLead, restoreFeedLead } from "../api";
 import JobCommentModal, { JobCommentStyles, WorkspaceCommentCell, pickWorkspaceComment } from "./JobComments";
 import { ContactedBadge, hasEarlierCalls, callLabel, callTone, shortDate } from "./ContactHistory";import { C } from "../theme";
 import { isPlainLeftClick } from "../lib/openLink";
@@ -129,6 +129,7 @@ const REVIEW_FILTER_OPTIONS = [
   { value: "all", label: "All" },
   { value: "qualified", label: "Qualified" },
   { value: "flagged", label: "Flagged for review" },
+  { value: "rejected", label: "Rejected by admin" },
   ...FEED_STATUS_FILTER_OPTIONS,
 ];
 
@@ -339,21 +340,22 @@ export default function JobsTable({
   // (/auth/me tenant.features.feedAdminAssign; the endpoint enforces it too).
   const feedAdminAssign = isAdmin && features.feedAdminAssign === true;
   const [assignLeadJob, setAssignLeadJob] = useState(null);
-  // Admin "Delete" on LinkedIn Feed rows (after review): ids removed this session,
-  // hidden at once before the parent's refetch lands.
-  const [deletedIds, setDeletedIds] = useState(() => new Set());
-  const [deleteError, setDeleteError] = useState(null); // { jobId, text }
-  const deleteLead = useCallback(async (j) => {
-    if (!window.confirm(`Delete "${j.title}" (${j.company || "no company"})? This removes the LinkedIn Feed lead permanently.`)) return;
-    setDeleteError(null);
+  // Admin "Reject" / "Restore" on LinkedIn Feed rows (after review). The lead is kept
+  // but hidden from the list; a row rejected here stays (dimmed, with Undo) until
+  // the next refetch. Overrides: { [jobId]: true (rejected) | false (restored) }.
+  const [rejectOverrides, setRejectOverrides] = useState({});
+  const [rejectError, setRejectError] = useState(null); // { jobId, text }
+  const isRejected = (j) => (j.id in rejectOverrides ? rejectOverrides[j.id] : !!j.rejected);
+  const setLeadRejected = useCallback(async (j, reject) => {
+    setRejectError(null);
     try {
-      await deleteFeedLead(j.id);
-      setDeletedIds((prev) => new Set(prev).add(j.id));
-      onDataChanged?.();
+      await (reject ? rejectFeedLead(j.id) : restoreFeedLead(j.id));
+      setRejectOverrides((prev) => ({ ...prev, [j.id]: reject }));
     } catch (err) {
-      setDeleteError({ jobId: j.id, text: err?.message || "Couldn't delete this lead." });
+      setRejectError({ jobId: j.id, text: err?.message || `Couldn't ${reject ? "reject" : "restore"} this lead.` });
     }
-  }, [onDataChanged]);
+  }, []);
+  useEffect(() => { setRejectOverrides({}); }, [jobs]);
   const [assignOverrides, setAssignOverrides] = useState({}); // { [jobId]: assignedTo | null }
   const assignedOf = (j) => (j.id in assignOverrides ? assignOverrides[j.id] : j.assignedTo);
   // My Workspace "Convert": the row being converted ({ job, pocName }) and the ids
@@ -460,6 +462,7 @@ export default function JobsTable({
       if (filters.review === "flagged" && j.passedFilter !== false) return false;
       if (filters.review === "qualified" && j.passedFilter === false) return false;
       if (FEED_STATUSES[filters.review] && j.feedStatus !== filters.review) return false;
+      if ((filters.review === "rejected") !== !!j.rejected) return false;  // hidden unless asked for
       if (!jobMatchesContact(j, filters.contact)) return false;
       if (query.trim()) {
         const q = query.toLowerCase();
@@ -760,7 +763,6 @@ export default function JobsTable({
               {!loading && pageRows.map((j) => {
                 // My Workspace lists my assigned jobs only — a row just unassigned here leaves it.
                 if (workspace && hiddenInWorkspace(j)) return null;
-                if (deletedIds.has(j.id)) return null;  // admin deleted this feed lead
                 // One normalized contact view per row — the cells below read the
                 // same values the filters, run stats and CSV export count.
                 const c = jobContact(j);
@@ -816,7 +818,8 @@ export default function JobsTable({
                   <small style={{ display: "block", marginTop: 3, color: "#B91C1C", fontSize: 11, whiteSpace: "normal" }}>{releaseError.text}</small>
                 );
                 return (
-                <tr key={j.id} className={"ha-row" + (locked ? " ajm-locked" : "")}>
+                <tr key={j.id} className={"ha-row" + (locked ? " ajm-locked" : "")}
+                  style={c.source === FEED_SOURCE && isRejected(j) && filters.review !== "rejected" ? { opacity: 0.55 } : undefined}>
                   {workspace ? (() => {
                     // Compact My Workspace row: two text lines per cell.
                     const pocTitle = c.pocKind === "poster" ? j.posterTitle : c.pocKind === "company" ? j.companyContactTitle : "";
@@ -1014,12 +1017,20 @@ export default function JobsTable({
                       onAssignToLead={feedAdminAssign && c.source === FEED_SOURCE ? () => setAssignLeadJob(j) : undefined} />
                     {isAdmin && c.source === FEED_SOURCE && (
                       <div style={{ marginTop: 6 }}>
-                        <button type="button" className="ajm-link danger" onClick={() => deleteLead(j)}
-                          title="Delete this LinkedIn Feed lead after review">Delete</button>
+                        {isRejected(j) ? (
+                          <span style={{ fontSize: 11.5, color: "#B91C1C", fontWeight: 600 }}>
+                            Rejected{" · "}
+                            <button type="button" className="ajm-link" onClick={() => setLeadRejected(j, false)}
+                              title="Show this lead in Harvested Jobs again">{filters.review === "rejected" ? "Restore" : "Undo"}</button>
+                          </span>
+                        ) : (
+                          <button type="button" className="ajm-link danger" onClick={() => setLeadRejected(j, true)}
+                            title="Reject this LinkedIn Feed lead after review. It is kept but hidden from Harvested Jobs; the Review filter's “Rejected by admin” shows it again.">Reject</button>
+                        )}
                       </div>
                     )}
-                    {deleteError?.jobId === j.id && (
-                      <div style={{ marginTop: 4, fontSize: 11.5, color: "#B91C1C" }}>{deleteError.text}</div>
+                    {rejectError?.jobId === j.id && (
+                      <div style={{ marginTop: 4, fontSize: 11.5, color: "#B91C1C" }}>{rejectError.text}</div>
                     )}
                     {releaseErrorEl}
                   </td>

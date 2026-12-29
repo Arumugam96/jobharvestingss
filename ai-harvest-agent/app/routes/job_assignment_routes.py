@@ -8,7 +8,8 @@ POST   /jobs/{id}/assign — claim the job for the current user (optional note);
 DELETE /jobs/{id}/assign — release the job; the assignee or an admin may do this
 POST   /jobs/{id}/assign-to — admin: give a LinkedIn Feed lead to a Business Lead
                            (while LINKEDIN_FEED_ROUND_ROBIN_ASSIGN is off)
-DELETE /jobs/{id}        — admin: delete a LinkedIn Feed lead after review
+POST   /jobs/{id}/reject  — admin: reject a LinkedIn Feed lead after review (kept, hidden)
+POST   /jobs/{id}/restore — admin: undo that rejection
 GET    /jobs/assignment-reminders/summary — how many of my self-assigned jobs
                            reached N days (default 7) without a dismissed reminder
 POST   /jobs/assignment-reminders/dismiss — dismiss every reminder due now
@@ -31,7 +32,9 @@ from app.services.job_assignment_service import (
     assign_job,
     assign_job_to_business_lead,
     assignment_view,
-    delete_feed_lead,
+    reject_feed_lead,
+    rejection_view,
+    restore_feed_lead,
     unassign_job,
 )
 
@@ -97,27 +100,50 @@ async def assign_job_to_lead(
     return {"job_id": job_id, "assigned_to": assignment_view(job)}
 
 
-@router.delete(
-    "/jobs/{job_id}",
+@router.post(
+    "/jobs/{job_id}/reject",
     status_code=status.HTTP_200_OK,
-    summary="Delete a LinkedIn Feed lead (admins only)",
+    summary="Reject a LinkedIn Feed lead after review (admins only)",
     responses={
         403: {"description": "Not an admin"},
         404: {"description": "Job not found"},
         422: {"description": "Not a LinkedIn Feed lead"},
     },
 )
-async def delete_feed_lead_route(
+async def reject_feed_lead_route(
     job_id: str,
     current_user: AuthenticatedUser = Depends(require_admin),
     db: AsyncSession = Depends(get_db_session),
 ) -> dict:
-    """Permanently delete a LinkedIn Feed lead after review (LINKEDIN_FEED_KEEP_ALL stores
-    every post, flagged ones included). Returns `{"job_id", "deleted": true, ...}`."""
-    out = await delete_feed_lead(db, job_id, current_user)
-    logger.info("feed_lead_deleted", job_id=job_id, admin=current_user.email,
-                company=out["company"], title=out["job_title"])
-    return out
+    """Reject a LinkedIn Feed lead: kept in the database (with the LLM's decision) but
+    hidden from Harvested Jobs; GET /jobs?review=rejected lists it, and
+    POST /jobs/{id}/restore undoes it. Returns `{"job_id", "rejected": {...}}`."""
+    job = await reject_feed_lead(db, job_id, current_user)
+    logger.info("feed_lead_rejected", job_id=job_id, admin=current_user.email,
+                company=job.company, title=job.job_title, feed_status=job.feed_status)
+    return {"job_id": job.id, "rejected": rejection_view(job)}
+
+
+@router.post(
+    "/jobs/{job_id}/restore",
+    status_code=status.HTTP_200_OK,
+    summary="Undo the rejection of a LinkedIn Feed lead (admins only)",
+    responses={
+        403: {"description": "Not an admin"},
+        404: {"description": "Job not found"},
+        422: {"description": "Not a LinkedIn Feed lead"},
+    },
+)
+async def restore_feed_lead_route(
+    job_id: str,
+    current_user: AuthenticatedUser = Depends(require_admin),
+    db: AsyncSession = Depends(get_db_session),
+) -> dict:
+    """Show a rejected LinkedIn Feed lead in Harvested Jobs again.
+    Returns `{"job_id", "rejected": null}`."""
+    job = await restore_feed_lead(db, job_id, current_user)
+    logger.info("feed_lead_restored", job_id=job_id, admin=current_user.email)
+    return {"job_id": job.id, "rejected": None}
 
 
 @router.delete(

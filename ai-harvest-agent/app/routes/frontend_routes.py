@@ -65,7 +65,7 @@ from app.services.report_service import (
 logger = structlog.get_logger(__name__)
 
 # GET /jobs `review`: qualified | flagged | a LinkedIn Feed review status.
-_REVIEW_PATTERN = "^(|qualified|flagged|" + "|".join(FEED_STATUSES) + ")$"
+_REVIEW_PATTERN = "^(|qualified|flagged|rejected|" + "|".join(FEED_STATUSES) + ")$"
 
 router = APIRouter(tags=["Jobs & Leads"])
 
@@ -217,7 +217,7 @@ def _apply_job_filters(jobs: list[dict], **f: Any) -> list[dict]:
     date_to       = f.get("date_to")
     review        = f.get("review")         or ""
 
-    result = jobs
+    result = [j for j in jobs if bool(j.get("rejected")) == (review == "rejected")]
     if review == "flagged":
         result = [j for j in result if j.get("passed_filter") is False]
     elif review == "qualified":
@@ -381,7 +381,7 @@ async def list_jobs(
     assigned_to_me: bool = Query(False,                   description="When true, return only jobs assigned to the authenticated user"),
     called:        str = Query("", pattern="^(|yes|contact|no)$", description="yes = jobs with a logged phone call of their own; contact = none of their own, but their contact (same number + company) was called on another job; no = neither (DB only)"),
     group:         str = Query("", pattern="^(|contact)$", description="contact (with called=no): one row per contact — its newest job, with `sibling_count` = the contact's other not-called jobs (DB only)"),
-    review:        str = Query("", pattern=_REVIEW_PATTERN, description="flagged = rows kept for a manual check (passed_filter=false, e.g. LinkedIn Feed posts the pipeline would drop); qualified = the rest; or a LinkedIn Feed review status (hot_lead, warm_lead, vendor_opportunity, staffing_firm_post, bench_marketing, job_seeker, not_hiring, needs_review, not_processed, extraction_failed, staffing_small, staffing_size_unknown)"),
+    review:        str = Query("", pattern=_REVIEW_PATTERN, description="flagged = rows kept for a manual check (passed_filter=false, e.g. LinkedIn Feed posts the pipeline would drop); qualified = the rest; rejected = LinkedIn Feed leads an admin rejected (hidden otherwise); or a LinkedIn Feed review status (hot_lead, warm_lead, vendor_opportunity, staffing_firm_post, bench_marketing, job_seeker, not_hiring, needs_review, not_processed, extraction_failed, staffing_small, staffing_size_unknown)"),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict:
     """

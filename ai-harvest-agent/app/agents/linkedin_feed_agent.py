@@ -933,6 +933,8 @@ class LinkedInFeedAgent:
         self._company_enrich   = bool(s.linkedin_feed_company_enrichment)
         self._company_page_max = max(0, int(s.linkedin_feed_company_page_max_visits))
         self._keep_all         = bool(getattr(s, "linkedin_feed_keep_all", True))
+        # Post URLs an admin rejected earlier (skip_post_urls): skipped, never stored again.
+        self._skip_urls: set[str] = set()
 
         # Per-source collection counts ("feed", "search: <q>") for the diagnostic.
         self._source_counts: dict[str, int] = {}
@@ -1532,6 +1534,11 @@ class LinkedInFeedAgent:
                 await asyncio.sleep(_LLM_RETRY_BACKOFF_S * (attempt + 1))
         return {}
 
+    def skip_post_urls(self, urls) -> None:
+        """Posts to skip in _process_posts: LinkedIn Feed leads an admin rejected after
+        review (scraped_jobs.rejected_at). Compared by permalink, before any LLM call."""
+        self._skip_urls = {u for u in (urls or ()) if u}
+
     async def _process_posts(
         self,
         raw_posts: list[dict],
@@ -1585,6 +1592,12 @@ class LinkedInFeedAgent:
                 "snippet":     text[:280],
                 "stage":       "collected",
             }
+
+            if self._skip_urls and self._permalink(rec["urn"]) in self._skip_urls:
+                rec["stage"] = "skipped_admin_rejected"
+                diag.append(rec)
+                logger.info("linkedin_feed_post_skipped_rejected", idx=idx, urn=rec["urn"][:40])
+                continue
 
             keyword_match = _is_candidate(text)
             # LINKEDIN_FEED_KEEP_ALL stores IT posts only: a post with no IT term at

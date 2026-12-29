@@ -8,7 +8,8 @@ assignee can release the job again, and so can an admin; nobody else can.
 
 Admins can also hand a LinkedIn Feed lead to a Business Lead
 (assign_job_to_business_lead, POST /jobs/{id}/assign-to) while feed round-robin
-(LINKEDIN_FEED_ROUND_ROBIN_ASSIGN) is off.
+(LINKEDIN_FEED_ROUND_ROBIN_ASSIGN) is off, and reject one after review
+(reject_feed_lead / restore_feed_lead — kept but hidden, never deleted).
 
 Identity is the user's email (users have no separate display name); the shown
 name is derived from it at claim time. Matching is case-insensitive.
@@ -158,7 +159,7 @@ async def assign_job_to_business_lead(
     Lead of the lead's tenant. An admin may reassign a lead someone already holds;
     re-picking the current owner only updates the note. Stored with
     assignment_source "admin". Raises 403 (not an admin), 404 (unknown job / other
-    tenant), 409 (feed round-robin is on) or 422 (not a feed lead / not a Business Lead)."""
+    tenant), 409 (feed round-robin is on, or the lead was rejected) or 422 (not a feed lead / not a Business Lead)."""
     # Imported lazily: auto_assignment_service imports this module.
     from app.services.auto_assignment_service import (
         SOURCE_ADMIN,
@@ -179,6 +180,11 @@ async def assign_job_to_business_lead(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Only LinkedIn Feed leads can be assigned to a Business Lead by an admin.",
+        )
+    if job.rejected_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This lead was rejected. Restore it before assigning it.",
         )
     if feed_round_robin_enabled():
         raise HTTPException(
@@ -206,16 +212,8 @@ async def assign_job_to_business_lead(
     return job
 
 
-async def delete_feed_lead(db: AsyncSession, job_id: str, admin: AuthenticatedUser) -> dict[str, Any]:
-    """Admin review action: permanently delete a LinkedIn Feed lead (DELETE /jobs/{id}),
-    e.g. after checking a flagged one (LINKEDIN_FEED_KEEP_ALL stores every post).
-
-    Only the scraped_jobs row is removed; its comments / call logs are soft links and
-    stay as history. Raises 403 (not an admin), 404 (unknown job / other tenant) or
-    422 (not a LinkedIn Feed lead — harvested jobs of other sources are never deleted
-    here). Returns {"job_id", "deleted": True, "company", "job_title"}."""
-    from sqlalchemy import delete
-
+async def _feed_lead_for_review(db: AsyncSession, job_id: str, admin: AuthenticatedUser) -> ScrapedJobORM:
+    """The LinkedIn Feed lead an admin reviews; 403 / 404 / 422 otherwise."""
     from app.services.auto_assignment_service import is_feed_source
 
     if not admin.is_admin:
@@ -229,9 +227,47 @@ async def delete_feed_lead(db: AsyncSession, job_id: str, admin: AuthenticatedUs
     if not is_feed_source(job.source):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Only LinkedIn Feed leads can be deleted.",
+            detail="Only LinkedIn Feed leads can be rejected.",
         )
-    out = {"job_id": job_id, "deleted": True, "company": job.company or "", "job_title": job.job_title or ""}
-    await db.execute(delete(ScrapedJobORM).where(ScrapedJobORM.id == job_id))
-    await db.commit()
-    return out
+    return job
+
+
+def rejection_view(job: ScrapedJobORM) -> dict[str, Any] | None:
+    """The `rejected` block of a job's API view; None when not rejected."""
+    if job.rejected_at is None:
+        return None
+    email = job.rejected_by_email or ""
+    return {
+        "email": email,
+        "name": display_name_from_email(email) if email else "",
+        "rejected_at": job.rejected_at.isoformat(),
+    }
+
+
+async def reject_feed_lead(db: AsyncSession, job_id: str, admin: AuthenticatedUser) -> ScrapedJobORM:
+    """Admin review action: reject a LinkedIn Feed lead (POST /jobs/{id}/reject).
+
+    The row is kept, with the LLM's decision beside the admin's, but hidden from
+    GET /jobs (unless review=rejected) and from auto-assignment / phone requests;
+    a later feed run skips the same post. Undone by restore_feed_lead. Rejecting
+    again keeps the first rejection. Raises 403 (not an admin), 404 (unknown job /
+    other tenant) or 422 (not a LinkedIn Feed lead)."""
+    job = await _feed_lead_for_review(db, job_id, admin)
+    if job.rejected_at is None:
+        job.rejected_at = datetime.now(timezone.utc)
+        job.rejected_by_email = (admin.email or "").strip().lower()
+        await db.commit()
+        await db.refresh(job)
+    return job
+
+
+async def restore_feed_lead(db: AsyncSession, job_id: str, admin: AuthenticatedUser) -> ScrapedJobORM:
+    """Undo an admin rejection (POST /jobs/{id}/restore): the lead shows in GET /jobs
+    again. Same errors as reject_feed_lead."""
+    job = await _feed_lead_for_review(db, job_id, admin)
+    if job.rejected_at is not None:
+        job.rejected_at = None
+        job.rejected_by_email = None
+        await db.commit()
+        await db.refresh(job)
+    return job

@@ -75,6 +75,7 @@ async def _candidates(run_pk: str, min_employees: int) -> list[dict]:
                 # Flagged for review (LINKEDIN_FEED_KEEP_ALL): may still be
                 # rejected by hand, so no Apollo credits are spent on it.
                 ScrapedJobORM.passed_filter.isnot(False),
+                ScrapedJobORM.rejected_at.is_(None),  # rejected by an admin
             )
         )).all()
 
