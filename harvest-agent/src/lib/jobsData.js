@@ -254,6 +254,8 @@ function mapApiJobFields(j) {
     // them. passed_filter defaults to true for legacy rows lacking the column.
     passedFilter: j.passed_filter !== false,
     filterReason: j.filter_reason || "",
+    // LinkedIn Feed review status (lib/feedStatus.js); "" for other sources.
+    feedStatus: j.feed_status || "",
     // Self-assignment lock: {email, name, assigned_at, note} or null (unassigned).
     assignedTo: j.assigned_to || null,
     // GET /jobs?called=no&group=contact: the contact's other not-called jobs.
@@ -322,6 +324,7 @@ export function mapJobToDetail(j) {
     companyState: j.companyState || j.company_state || "",
     passedFilter: j.passedFilter,
     filterReason: j.filterReason || "",
+    feedStatus: j.feedStatus || "",
   };
 }
 

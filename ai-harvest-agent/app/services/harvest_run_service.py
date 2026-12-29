@@ -34,6 +34,7 @@ from app.core.company_size import (
 from app.core.contact_keys import unique_contact_counts
 from app.core.contact_normalize import normalize_email, normalize_phone
 from app.core.dependencies import get_session_factory
+from app.core.feed_status import ALL_STATUSES as FEED_STATUSES
 from app.core.job_type_class import (
     JOB_TYPE_FILTER_VALUES, classify_job_type, job_type_class_expr, run_job_type_subquery,
 )
@@ -252,12 +253,15 @@ def _job_filter_conditions(
     (job_contact_called_expr); "no" those with a phone number and neither
     (job_not_called_conds). ``review`` = "flagged" keeps rows flagged for a manual
     check (passed_filter false, e.g. LinkedIn Feed staffing firms the size rule
-    would drop); "qualified" the rest."""
+    would drop); "qualified" the rest; a LinkedIn Feed review status
+    (app/core/feed_status.ALL_STATUSES, e.g. "hot_lead") keeps rows with it."""
     conds: list[Any] = []
     if review == "flagged":
         conds.append(ScrapedJobORM.passed_filter.is_(False))
     elif review == "qualified":
         conds.append(ScrapedJobORM.passed_filter.isnot(False))
+    elif review in FEED_STATUSES:
+        conds.append(ScrapedJobORM.feed_status == review)
     if called == "yes":
         conds.append(job_called_expr())
     elif called == "contact":
@@ -797,6 +801,7 @@ class HarvestRunService:
                     verification_status=j.get("verification_status", "pending"),
                     passed_filter=j.get("passed_filter", True),
                     filter_reason=j.get("filter_reason", ""),
+                    feed_status=j.get("feed_status") or "",
                     job_poster_name=j.get("job_poster_name"),
                     job_poster_designation=j.get("job_poster_designation"),
                     linkedin_profile_url=j.get("linkedin_profile_url"),
@@ -1914,7 +1919,8 @@ def scraped_job_view(job: ScrapedJobORM) -> dict[str, Any]:
         "verification_status":    job.verification_status,
         "passed_filter":          job.passed_filter,
         "filter_reason":          job.filter_reason,
-        "source":                 job.source,
+        "feed_status":            job.feed_status or "",
+        "source":              job.source,
         "job_poster_name":        job.job_poster_name,
         "job_poster_designation": job.job_poster_designation,
         # Point-of-contact location (linked recruiter: Apollo city/state/country, else

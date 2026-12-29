@@ -169,6 +169,10 @@ class ScrapedJobORM(Base):
     # still retained/shown; filter_reason records the first failing stage+value.
     passed_filter: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     filter_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # LinkedIn Feed review status (app/core/feed_status.py): chosen by the classifier
+    # LLM (hot_lead, warm_lead, vendor_opportunity, …) or set by code (not_processed,
+    # staffing_small, …). Empty for every other source.
+    feed_status: Mapped[str] = mapped_column(String(32), nullable=False, default="")
     job_poster_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     # LinkedIn "poster headline" free text — no real length ceiling (scraped
     # values exceed 255 chars), so Text not String(255). Mirrors

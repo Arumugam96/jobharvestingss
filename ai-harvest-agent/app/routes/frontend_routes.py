@@ -40,6 +40,7 @@ from app.core.company_size import band_to_tier
 from app.core.contact_keys import unique_contact_counts
 from app.core.job_type_class import JOB_TYPE_FILTER_VALUES, classify_job_type
 from app.core.dependencies import get_current_user
+from app.core.feed_status import ALL_STATUSES as FEED_STATUSES
 from app.core.tenant_context import get_current_tenant_id, is_all_access
 from app.models.auth import AuthenticatedUser
 from app.services.harvest_run_service import (
@@ -62,6 +63,9 @@ from app.services.report_service import (
 )
 
 logger = structlog.get_logger(__name__)
+
+# GET /jobs `review`: qualified | flagged | a LinkedIn Feed review status.
+_REVIEW_PATTERN = "^(|qualified|flagged|" + "|".join(FEED_STATUSES) + ")$"
 
 router = APIRouter(tags=["Jobs & Leads"])
 
@@ -218,6 +222,8 @@ def _apply_job_filters(jobs: list[dict], **f: Any) -> list[dict]:
         result = [j for j in result if j.get("passed_filter") is False]
     elif review == "qualified":
         result = [j for j in result if j.get("passed_filter") is not False]
+    elif review in FEED_STATUSES:
+        result = [j for j in result if j.get("feed_status") == review]
 
     if run_id:
         # The JSON file store isn't run-scoped (it only ever holds the latest
@@ -375,7 +381,7 @@ async def list_jobs(
     assigned_to_me: bool = Query(False,                   description="When true, return only jobs assigned to the authenticated user"),
     called:        str = Query("", pattern="^(|yes|contact|no)$", description="yes = jobs with a logged phone call of their own; contact = none of their own, but their contact (same number + company) was called on another job; no = neither (DB only)"),
     group:         str = Query("", pattern="^(|contact)$", description="contact (with called=no): one row per contact — its newest job, with `sibling_count` = the contact's other not-called jobs (DB only)"),
-    review:        str = Query("", pattern="^(|qualified|flagged)$", description="flagged = rows kept for a manual check (passed_filter=false, e.g. LinkedIn Feed staffing firms the size rule would drop); qualified = the rest"),
+    review:        str = Query("", pattern=_REVIEW_PATTERN, description="flagged = rows kept for a manual check (passed_filter=false, e.g. LinkedIn Feed posts the pipeline would drop); qualified = the rest; or a LinkedIn Feed review status (hot_lead, warm_lead, vendor_opportunity, staffing_firm_post, bench_marketing, job_seeker, not_hiring, needs_review, not_processed, extraction_failed, staffing_small, staffing_size_unknown)"),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict:
     """
@@ -552,7 +558,7 @@ async def job_facets(
     date_to:       str = Query("",    description="Same as GET /jobs"),
     assigned_to_me: bool = Query(False, description="Same as GET /jobs"),
     called:        str = Query("", pattern="^(|yes|contact|no)$", description="Same as GET /jobs"),
-    review:        str = Query("", pattern="^(|qualified|flagged)$", description="Same as GET /jobs"),
+    review:        str = Query("", pattern=_REVIEW_PATTERN, description="Same as GET /jobs"),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict:
     """Distinct Company / Job title / POC filter values (global) and filter-aware stats.

@@ -20,9 +20,11 @@ import {
   WhatsAppIcon, LinkedInIcon, SourceChip, SortHeader, PlainHeader,
   Select, SearchableSelect, MultiSelect, ContactActionBtn, DualContact, CompanySizeCell, PocCell,
   FilterStatusBadge,
+  FeedStatusPill,
 } from "./ui";
 import { mapJobToDetail, jobContact, phoneKey, sortSources, SOURCE_ORDER } from "../lib/jobsData";
 import { CONTACT_FILTER_OPTIONS, CLIENT_CONTACT_FILTER_OPTIONS, jobMatchesContact } from "../lib/contactFilter";
+import { FEED_STATUSES, FEED_STATUS_FILTER_OPTIONS } from "../lib/feedStatus";
 
 // Same chip colours as the Phone logs page's call outcomes.
 const OUTCOME_TONES = {
@@ -121,23 +123,29 @@ const JOB_TYPE_FILTER_OPTIONS = [
   { value: "not_specified", label: "Not specified" },
 ];
 
-// Review status: "flagged" = rows kept for a manual check (passed_filter=false —
-// e.g. LinkedIn Feed staffing firms the company-size rule would drop).
+// Review: "flagged" = rows kept for a manual check (passed_filter=false — e.g.
+// LinkedIn Feed posts the pipeline would drop), or one LinkedIn Feed review status.
 const REVIEW_FILTER_OPTIONS = [
   { value: "all", label: "All" },
   { value: "qualified", label: "Qualified" },
   { value: "flagged", label: "Flagged for review" },
+  ...FEED_STATUS_FILTER_OPTIONS,
 ];
 
 const FEED_SOURCE = "LinkedIn Feed";
 
-// Amber "Flagged" pill (reason on hover) plus a one-line reason, under the size.
+// LinkedIn Feed review-status pill (else the amber "Flagged" pill for a flagged
+// row without one), plus a one-line reason on flagged rows, under the size.
 function FlaggedNote({ job }) {
-  if (job.passedFilter !== false) return null;
+  const flagged = job.passedFilter === false;
+  const hasStatus = !!FEED_STATUSES[job.feedStatus];
+  if (!flagged && !hasStatus) return null;
   return (
     <div style={{ marginTop: 4, display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 2, maxWidth: 170 }}>
-      <FilterStatusBadge passed={false} reason={job.filterReason} />
-      {job.filterReason && (
+      {hasStatus
+        ? <FeedStatusPill status={job.feedStatus} reason={job.filterReason} />
+        : <FilterStatusBadge passed={false} reason={job.filterReason} />}
+      {flagged && job.filterReason && (
         <span title={job.filterReason}
           style={{ fontSize: 11, color: "#B45309", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
           {job.filterReason.replace(/^Would be dropped:\s*/i, "")}
@@ -451,6 +459,7 @@ export default function JobsTable({
       }
       if (filters.review === "flagged" && j.passedFilter !== false) return false;
       if (filters.review === "qualified" && j.passedFilter === false) return false;
+      if (FEED_STATUSES[filters.review] && j.feedStatus !== filters.review) return false;
       if (!jobMatchesContact(j, filters.contact)) return false;
       if (query.trim()) {
         const q = query.toLowerCase();

@@ -95,6 +95,7 @@ import structlog
 from app.config import Settings, get_settings
 from app.core.contact_grounding import ground_email, ground_phone
 from app.core.contact_normalize import normalize_email, normalize_phone
+from app.core import feed_status as fs
 from app.core.dependencies import get_llm_service
 from app.core.text_formatting import description_text_to_html, sanitize_description_html
 from app.core.exceptions import LLMUnavailableError
@@ -179,6 +180,8 @@ _FEED_CATEGORIES = (
 _KEEPER_CATEGORIES = ("urgent_direct_hiring", "vendor_registration", "vendor_requirement")
 _VENDOR_ASK_CATEGORIES = ("vendor_registration", "vendor_requirement")
 _URGENCY_LEVELS = ("high", "normal", "none")
+# review_status definitions for the classifier prompt ("hot_lead = …; warm_lead = …").
+_STATUS_PROMPT = "; ".join(f"{k} = {v}" for k, v in fs.LLM_STATUS_DEFINITIONS.items())
 
 # requester_type (LLM) → scraped_jobs.hiring_entity (existing vocabulary).
 _HIRING_ENTITY_MAP = {
@@ -412,6 +415,9 @@ class FeedLead:
     # The LLM classifier's decision in words ("LLM keep · urgent_direct_hiring ·
     # confidence 0.90 · …: reason"); stored on every row in filter_reason.
     llm_decision:    str = ""
+    # Review status (app/core/feed_status.py): the classifier LLM's review_status
+    # (hot_lead, warm_lead, …) or one set by code (not_processed, staffing_small, …).
+    feed_status:     str = ""
 
     def to_scraped_job_dict(self) -> dict[str, Any]:
         """Map onto ScrapedJobORM's canonical dict shape (see
@@ -450,6 +456,7 @@ class FeedLead:
             # Review reason + the LLM's decision; VARCHAR(255) on Postgres.
             "filter_reason":          " — ".join(
                 x for x in (self.review_reason, self.llm_decision) if x)[:255],
+            "feed_status":            self.feed_status[:32],
         }
 
 
@@ -1631,6 +1638,8 @@ class LinkedInFeedAgent:
                         reason=classification.get("reason"),
                     )
                     cat_counts[cat] = cat_counts.get(cat, 0) + 1
+                    status = fs.resolve_llm_status(classification, self._min_confidence)
+                    rec["review_status"] = status
                     keeper = self._is_keeper(classification)
                     # A staffing firm's post that passes every other gate goes on to
                     # extraction; the company-size rule decides it after enrichment.
@@ -1672,7 +1681,7 @@ class LinkedInFeedAgent:
                             stop_reason = "llm_cap"
                             break
                         lead = self._raw_lead(raw, text, "Not extracted: LLM call cap reached",
-                                              keyword_match, decision)
+                                              keyword_match, decision, status)
                         rec["stage"] = "stored_unextracted"
                     else:
                         extracted = await self._call_llm(lambda t=text, r=raw: self._extract(t, r))
@@ -1696,15 +1705,17 @@ class LinkedInFeedAgent:
                                 diag.append(rec)
                                 continue
                             lead = self._raw_lead(raw, text, "LLM extraction returned nothing",
-                                                  keyword_match, decision)
+                                                  keyword_match, decision, fs.EXTRACTION_FAILED)
                             rec["stage"] = "stored_empty_extraction"
                         else:
                             lead.llm_decision = decision
+                            lead.feed_status = status
                             if rejected:  # LINKEDIN_FEED_KEEP_ALL
                                 lead.review_reason = f"Would be dropped: {_DROP_LABELS[drop_stage]}"
                                 rec["stage"] = f"stored_{drop_stage}"
                             elif drop_staffing:  # LINKEDIN_FEED_KEEP_ALL
                                 lead.review_reason = "Would be dropped: staffing firm"
+                                lead.feed_status = fs.STAFFING_FIRM_POST
                                 rec["stage"] = "stored_dropped_staffing_firm"
                             else:
                                 lead.staffing_signal = staffing_why
@@ -1892,6 +1903,7 @@ class LinkedInFeedAgent:
 
     def _raw_lead(
         self, raw: dict, text: str, why: str, keyword_match: bool = True, decision: str = "",
+        status: str = fs.NOT_PROCESSED,
     ) -> FeedLead:
         """A flagged lead for a post the LLM didn't (fully) process, kept by
         LINKEDIN_FEED_KEEP_ALL: only what the page itself shows — the post text, its
@@ -1903,6 +1915,7 @@ class LinkedInFeedAgent:
             profile_url = ""  # company/school link, not a person's profile
         post_text = (str(raw.get("text") or "").strip() or text)[:_POST_TEXT_MAX_CHARS]
         lead = FeedLead(
+            feed_status=status,
             job_title=("LinkedIn post (not extracted)" if decision
                        else "LinkedIn post (not processed by the LLM)"),
             recruiter_name=_clean(raw.get("author_name", "")),
@@ -2047,8 +2060,10 @@ class LinkedInFeedAgent:
             "its bench / hotlist / services; non_staffing_vendor = seeking suppliers of "
             "goods or non-staffing services; ad_promo = an ad for a product, course or "
             "event; others as named), "
+            f'"review_status": one of {list(fs.LLM_STATUSES)} — the label an admin '
+            f"reviewing this post sees: {_STATUS_PROMPT}, "
             '"confidence": number between 0 and 1 (your confidence in is_prospect), '
-            '"reason": str (one short sentence)}'
+            '"reason": str (one short sentence explaining review_status)}'
         )
         system = (
             "You screen LinkedIn posts for SightSpectrum, an IT staffing and recruitment "
@@ -2575,11 +2590,13 @@ class LinkedInFeedAgent:
                 lead.review_reason = (
                     f"Staffing firm ({why}), company size unknown — check before use"
                 )
+                lead.feed_status = fs.STAFFING_SIZE_UNKNOWN
                 logger.info("linkedin_feed_lead_flagged_staffing_unknown_size",
                             company=lead.company, signal=why, url=lead.post_url)
                 kept.append(lead)
                 continue
             if not _DROP_ALL_STAFFING_FIRMS and size_floor >= _STAFFING_KEEP_MIN_EMPLOYEES:
+                lead.feed_status = fs.STAFFING_FIRM_POST  # kept: large staffing firm
                 logger.info("linkedin_feed_lead_kept_large_staffing",
                             company=lead.company, size=size, signal=why, url=lead.post_url)
                 kept.append(lead)
@@ -2588,6 +2605,7 @@ class LinkedInFeedAgent:
                      else f"{_STAFFING_KEEP_MIN_EMPLOYEES - 1} or fewer employees")
             if self._keep_all:
                 lead.review_reason = f"Would be dropped: staffing firm ({why}), {size} ({limit})"
+                lead.feed_status = fs.STAFFING_SMALL
                 logger.info("linkedin_feed_lead_flagged_staffing",
                             company=lead.company, size=size, signal=why, url=lead.post_url)
                 kept.append(lead)

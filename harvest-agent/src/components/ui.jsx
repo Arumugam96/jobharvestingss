@@ -5,6 +5,7 @@ import {
 import useCountUp from "../useCountUp";
 import { C, SRC_TONES, STATUS_TONES, SIZE_TIER_STYLE } from "../theme";
 import { contactParts } from "../lib/jobsData";
+import { FEED_STATUSES } from "../lib/feedStatus";
 
 /** WhatsApp logo as an inline SVG in `currentColor` (lucide has no brand icons). */
 export const WhatsAppIcon = ({ size = 16 }) => (
@@ -48,6 +49,22 @@ export const FilterStatusBadge = ({ passed, reason }) => {
     <span className="ha-pill" title={passed ? "Passed every active filter rule" : (reason || "Did not match the active filters")}
       style={{ background: tone.background, color: tone.color, display: "inline-flex", alignItems: "center", gap: 5, cursor: reason ? "help" : "default" }}>
       <Icon size={12} /> {tone.label}
+    </span>
+  );
+};
+
+// LinkedIn Feed review status pill (the classifier LLM's label, or one set by
+// code); hover shows what the status means plus the LLM's decision / reason.
+export const FeedStatusPill = ({ status, reason }) => {
+  const s = FEED_STATUSES[status];
+  if (!s) return null;
+  const title = reason ? `${s.hint}
+
+${reason}` : s.hint;
+  return (
+    <span className="ha-pill" title={title}
+      style={{ background: s.bg, color: s.fg, display: "inline-flex", alignItems: "center", gap: 5, cursor: "help", whiteSpace: "nowrap" }}>
+      {s.label}
     </span>
   );
 };

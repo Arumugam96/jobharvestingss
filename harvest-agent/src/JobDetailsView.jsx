@@ -6,6 +6,7 @@ import { getOutreachStatus, getJobOutreachDetail, runJobResdexSearch, openLoginR
 import LiveBrowserView from "./components/LiveBrowserView";
 import { ContactTimeline } from "./components/ContactHistory";
 import { InheritedCallLine } from "./components/PhoneVerify";
+import { FeedStatusPill } from "./components/ui";
 import { useCurrentUserEmail, isAssignedToOther } from "./components/AssignJob";
 import { useTenant } from "./TenantContext";
 import { GLASS, GLASS_BTN, PAGE_BG, GLASS_FALLBACK } from "./theme";
@@ -1214,6 +1215,18 @@ function JobDetailsView({ job = {}, onBack = () => {}, onEdit }) {
                   </div>
                 )}
                 */}
+                {job.feedStatus && (
+                  <div className="ha-row">
+                    <span className="ha-key">Review status</span>
+                    <span className="ha-val"><FeedStatusPill status={job.feedStatus} reason={job.filterReason} /></span>
+                  </div>
+                )}
+                {job.feedStatus && job.filterReason && (
+                  <div className="ha-row">
+                    <span className="ha-key">LLM decision</span>
+                    <span className="ha-val">{job.filterReason}</span>
+                  </div>
+                )}
                 <div className="ha-row">
                   <span className="ha-key">Hiring</span>
                   <span className="ha-val">{job.hiringEntity || <span className="ha-muted">—</span>}</span>
