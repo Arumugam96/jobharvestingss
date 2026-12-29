@@ -1,37 +1,44 @@
-"""Ingest: pick the pages -> crawl -> extract -> score -> upsert.
+"""Ingest: keyword search -> crawl -> extract -> keyword check -> score -> upsert.
 
-Two ways to pick the pages:
-- keyword search (`keywords` + `channels`): each channel's site search (search.py) is run
-  for each keyword and the result pages are read; every row is tagged with the keywords
-  whose search found it (`search_keywords`).
-- radar (no keywords): the configured pages in sources.yaml, filtered by type/campaign/url.
+Each selected channel's site search (search.py, URLs in sources.yaml) is run for each starred
+keyword, and the web-search channel runs its phrased open-web searches (web.py); the result
+pages are read. There are no fixed pages: only what a search finds is read.
+
+A row is saved only when its own text (title, description, facts, the evidence sentence its
+extractor found) mentions at least one of the run's starred keywords (keywords.py, aliases
+included). It is tagged with exactly the keywords it mentions (`search_keywords`), so a lead
+counts for a keyword only when it really mentions it. Rows that fail the check, and pages an
+extractor drops (expired, undated, too old), are reported under `dropped`, never as failures.
 """
 import asyncio
 import logging
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import httpx
-import yaml
 
+from app.dynamic365 import keywords as kwm
+from app.dynamic365 import sam, web
 from app.dynamic365.config import get_settings
 from app.dynamic365.crawler import crawl_many, make_crawler, short_error
 from app.dynamic365.db import merge_keywords, session_scope, upsert
 from app.dynamic365.extractors import registry
-from app.dynamic365.extractors.base import ExtractContext, ExtractionError, SourceSpec
-from app.dynamic365.models import CrawlLog, Tender
+from app.dynamic365.extractors.base import ExtractContext, ExtractionError, LeadDropped, SourceSpec
+from app.dynamic365.models import CrawlLog, Signal, Tender
 from app.dynamic365.scoring import apply_renewal_date
-from app.dynamic365.search import CHANNEL_SEARCH, SearchError, candidate_pool, pick_relevant
+from app.dynamic365.search import (
+    CHANNEL_SEARCH,
+    RUN_CHANNELS,
+    SAM_CHANNEL,
+    WEB_CHANNEL,
+    SearchError,
+    candidate_pool,
+    pick_relevant,
+)
 
 log = logging.getLogger(__name__)
-
-
-def load_sources(path: Path | None = None) -> list[SourceSpec]:
-    path = path or get_settings().sources_file
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    return [SourceSpec(**s) for s in data.get("sources", [])]
 
 
 @dataclass
@@ -40,8 +47,32 @@ class IngestReport:
     succeeded: int = 0
     rows: int = 0
     failures: list[dict] = field(default_factory=list)
-    # keyword mode: one entry per (channel, keyword) search
+    # one entry per (channel, keyword) site search, and one per web-search call
     searches: list[dict] = field(default_factory=list)
+    # pages / rows read but not kept: {url, reason, keyword?}
+    dropped: list[dict] = field(default_factory=list)
+    # web-search summary (web.discover): searches run vs capped, hits, drop counts, kept per type
+    web: dict[str, Any] | None = None
+    # SAM.gov summary (sam.discover): calls used vs budget, notices seen / kept / not checked
+    sam: dict[str, Any] | None = None
+    # saved leads per starred keyword and lead type: {"Dynamics 365": {"Tender": 3, "Buyer request": 1}}
+    by_keyword: dict[str, dict[str, int]] = field(default_factory=dict)
+
+
+def row_text(row: Tender | Signal) -> str:
+    """The text a row is checked against for the starred keywords."""
+    parts: list[Any] = [row.title, getattr(row, "description", None), getattr(row, "summary", None),
+                        *(getattr(row, "key_facts", None) or [])]
+    ev = (row.raw or {}).get("keyword_evidence") if isinstance(row.raw, dict) else None
+    if isinstance(ev, dict):
+        parts += list(ev.values())
+    return "\n".join(str(p) for p in parts if p)
+
+
+def lead_label(row: Tender | Signal) -> str:
+    if isinstance(row, Tender):
+        return "Tender"
+    return {"buyer_request": "Buyer request", "news": "News", "forum_post": "Forum"}.get(row.kind, row.kind.title())
 
 
 # on_progress(event, spec, **info). Events: "searching" (label=...), "planned" (total=...),
@@ -105,24 +136,42 @@ async def _search_specs(
     return list(specs.values()), found_by
 
 
+async def _run_channel_specs(
+    channel: str, keywords: list[str], locations: list[str] | None, report: IngestReport, progress: ProgressFn
+) -> tuple[list[SourceSpec], dict[str, list[str]]]:
+    """Web search / SAM.gov: planned across all keywords with a per-run call budget."""
+    name = "Web search" if channel == WEB_CHANNEL else "SAM.gov"
+    try:
+        if channel == WEB_CHANNEL:
+            return await web.discover(keywords, locations, report, progress)
+        return await sam.discover(keywords, report, progress)
+    except Exception as e:  # one channel must not stop the others
+        log.exception("%s crashed", name)
+        msg = f"{type(e).__name__}: {short_error(sam.redact(str(e)))}"
+        report.failures.append({"url": name, "type": channel, "error": msg})
+        return [], {}
+
+
 async def ingest(
     *,
-    types: set[str] | None = None,
-    campaign: str | None = None,
-    url: str | None = None,
+    keywords: list[str],
+    channels: list[str],
     fresh: bool = False,
-    keywords: list[str] | None = None,
-    channels: list[str] | None = None,
+    locations: list[str] | None = None,
     channel_names: dict[str, str] | None = None,
     on_progress: ProgressFn | None = None,
 ) -> IngestReport:
-    """Crawl, extract and save. With `keywords` and `channels`, search those channels' sites
-    for the keywords (search.py); otherwise read the matching sources.yaml pages."""
+    """Search the channels for the starred keywords (search.py, and web.py for the web-search
+    channel with the picked `locations`), then crawl, extract, check and save what the searches
+    found. Raises ValueError without keywords or channels."""
+    keywords = [k.strip() for k in (keywords or []) if k.strip()]
+    if not keywords or not channels:
+        raise ValueError(
+            "a run needs at least one keyword and one channel: only keyword searches are run"
+        )
     progress = on_progress or (lambda *_a, **_k: None)
     reg = registry()
     report = IngestReport()
-    keywords = [k.strip() for k in (keywords or []) if k.strip()]
-    search_mode = bool(keywords and channels)
 
     s = get_settings()
     async with (
@@ -130,16 +179,16 @@ async def ingest(
         httpx.AsyncClient(headers={"User-Agent": s.http_user_agent}, follow_redirects=True, timeout=60) as http,
     ):
         ctx = ExtractContext(crawler=crawler, http=http, fresh=fresh)
-        found_by: dict[str, list[str]] = {}
-        if search_mode:
-            specs, found_by = await _search_specs(keywords, channels or [], ctx, report, progress, channel_names or {})
-        else:
-            specs = [
-                sp for sp in load_sources()
-                if (types is None or sp.type in types)
-                and (campaign is None or sp.campaign == campaign)
-                and (url is None or sp.url == url)
-            ]
+        site_channels = [c for c in channels if c not in RUN_CHANNELS]
+        specs, found_by = await _search_specs(keywords, site_channels, ctx, report, progress, channel_names or {})
+        for channel in (SAM_CHANNEL, WEB_CHANNEL):  # SAM.gov first: exact data, cheap to merge
+            if channel not in channels:
+                continue
+            known = {sp.url for sp in specs}
+            cspecs, cfound = await _run_channel_specs(channel, keywords, locations, report, progress)
+            specs += [sp for sp in cspecs if sp.url not in known]
+            for url, kws in cfound.items():
+                found_by[url] = merge_keywords(found_by.get(url), kws)
         report.sources = len(specs)
         for sp in [sp for sp in specs if sp.type not in reg]:
             report.failures.append({"url": sp.url, "type": sp.type, "error": f"unknown source type {sp.type!r}"})
@@ -150,6 +199,8 @@ async def ingest(
         progress("crawling", None)
         pages = await crawl_many(crawler, prefetch_urls, fresh=fresh)
 
+        lead_domains: dict[str, str] = {}
+        by_keyword: dict[str, Counter] = {k: Counter() for k in keywords}
         for spec in specs:
             page = pages.get(spec.url)
             progress("extracting", spec)
@@ -158,6 +209,11 @@ async def ingest(
             except TimeoutError:
                 log.warning("Extractor timed out after %ss for %s", s.source_timeout_s, spec.url)
                 await _record(spec, ok=False, error=f"timed out after {s.source_timeout_s}s", report=report)
+                progress("done", spec)
+                continue
+            except LeadDropped as e:
+                _drop(report, spec.url, str(e), spec.search_keyword)
+                await _record(spec, ok=True, rows=0, report=report)
                 progress("done", spec)
                 continue
             except ExtractionError as e:
@@ -170,19 +226,41 @@ async def ingest(
                 progress("done", spec)
                 continue
 
-            tags = found_by.get(spec.url, [])
+            saved = 0
             async with session_scope() as session:
                 for row in rows:
+                    mentioned = kwm.matched_keywords(keywords, row_text(row))
+                    if not mentioned:
+                        _drop(report, row.source_url, f"does not mention {', '.join(keywords)}", spec.search_keyword)
+                        continue
                     if isinstance(row, Tender):
                         apply_renewal_date(row)
-                    if tags:
-                        row.search_keywords = merge_keywords(row.search_keywords, tags)
+                    row.search_keywords = merge_keywords(row.search_keywords, mentioned)
                     await upsert(session, row)
+                    saved += 1
+                    for k in mentioned:
+                        by_keyword[k][lead_label(row)] += 1
                 await session.commit()
-            await _record(spec, ok=True, rows=len(rows), report=report)
+            if saved and spec.hint.get("web"):
+                lead_domains.setdefault(spec.hint.get("domain") or "", spec.url)
+            await _record(spec, ok=True, rows=saved, report=report)
             progress("done", spec)
 
+    report.by_keyword = {k: dict(c) for k, c in by_keyword.items()}
+    lead_domains.pop("", None)
+    if lead_domains:
+        try:
+            await web.learn_domains({}, lead_domains)
+        except Exception:  # domain memory is a convenience; never fail a run on it
+            log.exception("Could not record web lead domains")
     return report
+
+
+def _drop(report: IngestReport, url: str, reason: str, keyword: str | None) -> None:
+    entry: dict[str, Any] = {"url": url, "reason": reason}
+    if keyword:
+        entry["keyword"] = keyword
+    report.dropped.append(entry)
 
 
 async def _record(

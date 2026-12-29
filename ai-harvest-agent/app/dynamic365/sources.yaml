@@ -1,113 +1,103 @@
-# Each source: url, type (see app/dynamic365/extractors/__init__.py), campaign, optional country/label/notes.
-# campaign: uk_renewal | uae_einvoicing | intent | market_insights
-# `manual` holds hand-entered facts for sources that cannot be crawled automatically.
+# Every URL RFP Discovery calls, per channel. Nothing else is read: every lead comes from one of
+# these searches (app/dynamic365/search.py, sam.py, web.py), and the code has no built-in copy of
+# these URLs. A missing URL is reported as an error for that channel, never replaced by a default.
+#
+# Keyed by channel id (app/dynamic365/discovery.py CHANNELS).
+#   url        the keyword search itself (a channel without one is not offered in the UI)
+#   endpoints  every other URL the channel uses: detail APIs, description APIs, the link format
+#              saved on each lead
+# Placeholders:
+#   {q}          the keyword, URL-encoded            ("dynamics 365" -> "dynamics%20365")
+#   {slug}       the keyword as an ET topic slug     ("dynamics 365" -> "dynamics-365")
+#   {id}         a notice id from the search results
+#   {notice_id}  a notice id from the notice's own link
+#   {ocid}       an Open Contracting id (ocds-...)
 
-sources:
-  # ---------------- UK public tenders ----------------
-  - url: https://www.contractsfinder.service.gov.uk/Notice/Attachment/c501fae9-e67c-41ce-a799-2c31f5d6e81d
-    type: uk_tender_attachment
-    campaign: uk_renewal
-    country: UK
-    label: DfE - IRIS365 D365 support contract (up for re-tender)
+searches:
+  contracts-finder:
+    url: https://www.contractsfinder.service.gov.uk/api/rest/2/search_notices/json
+    method: JSON API - POST with the keyword and a published-from date in the body
+    endpoints:
+      notice_api: https://www.contractsfinder.service.gov.uk/api/rest/2/get_published_notice/json/{notice_id}
+      notice_page: https://www.contractsfinder.service.gov.uk/Notice/{id}
 
-  - url: https://www.find-tender.service.gov.uk/Notice/060119-2025
-    type: uk_tender_fts
-    campaign: uk_renewal
-    country: UK
-    label: Housing management transformation to D365 (runs to 2027)
+  find-a-tender:
+    url: https://www.find-tender.service.gov.uk/Search/Results
+    method: Browser - the keyword is typed into the site's search form
+    endpoints:
+      release_api: https://www.find-tender.service.gov.uk/api/1.0/ocdsReleasePackages/{notice_id}
+      record_api: https://www.find-tender.service.gov.uk/api/1.0/ocdsRecordPackages/{ocid}
+      notice_page: https://www.find-tender.service.gov.uk/Notice/{id}
 
-  - url: https://www.contractsfinder.service.gov.uk/Notice/b0897c63-82af-4e7e-a2ba-4768c1787ed9
-    type: uk_tender_cf
-    campaign: uk_renewal
-    country: UK
-    label: Vehicle Certification Agency - D365 upgrade & migration
+  economic-times:
+    url: https://economictimes.indiatimes.com/topic/{slug}
+    method: Topic page named after the keyword (finds nothing if ET has no such topic)
 
-  - url: https://www.find-tender.service.gov.uk/procurement/ocds-h6vhtk-069d18
-    type: uk_tender_fts
-    campaign: uk_renewal
-    country: UK
-    label: Trent & Dove Housing - D365 partner services
+  sam-gov:
+    url: https://api.sam.gov/opportunities/v2/search
+    method: SAM.gov API - keyword in open notice titles, plus open IT notices whose descriptions are checked
+    endpoints:
+      description_api: https://api.sam.gov/prod/opportunities/v1/noticedesc
+      notice_page: https://sam.gov/opp/{id}/view
 
-  - url: https://www.find-tender.service.gov.uk/Notice/018942-2026
-    type: uk_tender_fts
-    campaign: uk_renewal
-    country: UK
-    label: D365 CRM support (ref RSH0090) - renews Mar 2027
+  web-search:
+    url: https://api.langsearch.com/v1/web-search
+    method: LangSearch open-web search with the phrasings below; buyer/seller check before any page is read
 
-  - url: https://www.find-tender.service.gov.uk/Notice/071662-2025
-    type: uk_tender_fts
-    campaign: uk_renewal
-    country: UK
-    label: Kent - D365 CRM annual support
+# SAM.gov, US federal opportunities (app/dynamic365/sam.py). EVERY API call counts against the
+# key's daily limit (as low as 10/day for an account without a SAM.gov role, 1,000 with one), so
+# a run never makes more than max_calls_per_run calls. Per run, in this order:
+#   1. one title search per starred keyword (open notices, posted in the last year)
+#   2. one pull per NAICS code below (open notices posted in the last posted_days)
+#   3. with the calls left: the description of each pulled notice whose title looks like
+#      ERP / CRM / Microsoft work (title_hints), checked for the keyword
+# A notice is kept only when its title or description mentions a starred keyword and it is
+# still open for responses. Notices left unchecked are reported, never saved unchecked.
+sam_gov:
+  max_calls_per_run: 10
+  posted_days: 30
+  naics: ["541511", "541512", "541519"]  # custom programming, systems design, other IT services
+  notice_types: [Solicitation, Combined Synopsis/Solicitation, Presolicitation, Sources Sought]
+  # strongest first: when calls run short, the best-looking notices get their description read
+  title_hints: [Dynamics, Microsoft, Power Platform, Power Apps, Dataverse, ERP, CRM,
+                enterprise resource, customer relationship, financial management system,
+                financial system, accounting system, business application, case management system]
 
-  - url: https://www.find-tender.service.gov.uk/procurement/ocds-h6vhtk-05debc
-    type: uk_tender_fts
-    campaign: uk_renewal
-    country: UK
-    label: Imperial War Museums - D365 consultants & developers lot
-
-  - url: https://www.find-tender.service.gov.uk/Notice/000448-2026
-    type: uk_tender_fts
-    campaign: uk_renewal
-    country: UK
-    label: Anchor - transformation consultant working with its D365 vendor
-
-  # ---------------- UAE ----------------
-  - url: https://www.tendersontime.com/uae-tenders/erp-tenders/
-    type: uae_tender_listing
-    campaign: uae_einvoicing
-    country: AE
-    label: UAE ERP tenders (includes a D365 implementation tender)
-    notes: Site is behind a Cloudflare bot challenge; it is not bypassed. Copy the tenders you can see in a browser into manual.tenders.
-    # manual:
-    #   tenders:
-    #     - title: "Supply and implementation of Microsoft Dynamics 365 ERP"
-    #       buyer_name: "..."
-    #       reference: "..."
-    #       deadline: "2027-01-31"
-    #       description: "..."
-    #       detail_url: "https://www.tendersontime.com/..."
-
-  - url: https://uaetechnewstracker.com/agp-article/945746961-dynamic-netsoft-targets-uae-dynamics-365-e-invoicing-readiness
-    type: news
-    campaign: uae_einvoicing
-    country: AE
-    label: UAE e-invoicing mandate - deadlines & readiness
-
-  - url: https://dynamicsstream.com/
-    type: competitor
-    campaign: uae_einvoicing
-    country: AE
-    label: Dynamics Stream - UAE e-invoicing for BC and F&O
-    notes: Crawls normally; the manual block below is only a fallback if the site becomes unreachable.
-    manual:
-      organisation: Dynamics Stream
-      summary: Already sells UAE e-invoicing solutions for Dynamics 365 Business Central and Finance & Operations.
-      d365_products: [Business Central, Finance & Operations]
-      intent: e_invoicing
-
-  # ---------------- Community forums ----------------
-  - url: https://community.dynamics.com/forums/thread/details/?threadid=6cfca1f3-967a-ef11-a671-7c1e52164557
-    type: forum_post
-    campaign: intent
-    label: Customer asking for a new Business Central partner (older post)
-
-  - url: https://community.dynamics.com/forums/thread/details/?threadid=3d40059b-dee3-f111-84ea-70a8a58b239f
-    type: forum_post
-    campaign: intent
-    label: GP to Business Central migration question
-
-  # ---------------- Market insights (news) ----------------
-  # Economic Times topic pages: each relevant article (Dynamics / ERP / CRM, last 2 years)
-  # becomes one news signal. Add any https://economictimes.indiatimes.com/topic/<slug> page.
-  - url: https://economictimes.indiatimes.com/topic/microsoft-dynamics-365
-    type: et_news
-    campaign: market_insights
-    country: IN
-    label: Economic Times - Microsoft Dynamics 365 news
-
-  - url: https://economictimes.indiatimes.com/topic/erp-implementation
-    type: et_news
-    campaign: market_insights
-    country: IN
-    label: Economic Times - ERP implementation news
+# Web search (app/dynamic365/web.py). Every starred keyword is searched with each phrasing, once
+# per location picked in the UI (or once without a location). Searches are planned in this
+# order and stop at max_searches_per_run for the WHOLE run, however many keywords are starred:
+# first phrasing of each lead type first, so every lead type gets searched before any repeats.
+#   {kw}  the keyword in its canonical spelling ('dynamic 365' -> 'Dynamics 365')
+#   {loc} a location picked in the UI (left out when none is picked)
+web_search:
+  max_searches_per_run: 15
+  results_per_search: 10
+  phrasings:
+    tender:
+      - "invitation to tender {kw} {loc}"
+      - "request for proposal {kw} implementation {loc}"
+    buyer_request:
+      - "looking for {kw} partner {loc}"
+      - "recommend {kw} consultant {loc}"
+    buying_news:
+      - "selects Microsoft {kw} {loc}"
+  # offered as chips in the UI; any other location can be typed in
+  locations: [United Arab Emirates, United Kingdom, United States, India]
+  # picked when the form opens, and used when a run request sends no `locations` at all
+  default_locations: [United Arab Emirates]
+  # never leads: encyclopaedias, video, Microsoft's own product/docs pages, login-walled sites
+  skip_domains:
+    - wikipedia.org
+    - youtube.com
+    - microsoft.com
+    - learn.microsoft.com
+    - techcommunity.microsoft.com
+    - appsource.microsoft.com
+    - linkedin.com
+    - facebook.com
+    - x.com
+    - twitter.com
+    - instagram.com
+    - web.archive.org
+    - glassdoor.com
+    - indeed.com

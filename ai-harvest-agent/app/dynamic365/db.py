@@ -13,9 +13,9 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.config import get_settings as get_app_settings
 from app.core.dependencies import get_engine
-from app.dynamic365.models import CrawlLog, Signal, Tender
+from app.dynamic365.models import CrawlLog, Signal, Tender, WebDomain
 
-TABLES = [Tender.__table__, Signal.__table__, CrawlLog.__table__]
+TABLES = [Tender.__table__, Signal.__table__, CrawlLog.__table__, WebDomain.__table__]
 log = logging.getLogger(__name__)
 
 

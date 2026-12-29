@@ -1,7 +1,7 @@
 """Adapters for the RFP Discovery page (harvest-agent/src/pages/RFPDiscovery.jsx).
 
-- Connections: the channels the user picks, grouped; `searchable` marks the ones with a
-  keyword search (search.py).
+- Connections: the channels the user picks, grouped; only channels with a keyword search
+  (search.py + its URL in sources.yaml) are offered.
 - Runs: "Run search" searches each selected channel's site for each keyword and reads the
   results (`pipeline.ingest(keywords=..., channels=...)`) in the background so the browser
   can poll progress. Only one run at a time (one headless browser per run).
@@ -19,15 +19,16 @@ from datetime import date, datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
 
-from sqlmodel import col, select
+from sqlmodel import select
 
 from app.dynamic365.config import get_settings
 from app.dynamic365.db import session_scope
 from app.dynamic365.extractors.base import SourceSpec
-from app.dynamic365.models import CrawlLog, Signal, Tender
-from app.dynamic365.pipeline import ingest, load_sources
+from app.dynamic365.models import Signal, Tender
+from app.dynamic365 import sam, web
+from app.dynamic365.pipeline import ingest
 from app.dynamic365.scoring import score_signal, score_tender
-from app.dynamic365.search import searchable
+from app.dynamic365.search import SAM_CHANNEL, WEB_CHANNEL, load_searches, searchable
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +65,14 @@ CHANNELS: dict[str, dict[str, Any]] = {
         "name": "The Economic Times", "domain": "economictimes.indiatimes.com",
         "group": "Market insights", "types": {"et_news"},
     },
+    SAM_CHANNEL: {
+        "name": "SAM.gov", "domain": "sam.gov (US federal)",
+        "group": "US public tenders", "types": {"us_sam"},
+    },
+    WEB_CHANNEL: {
+        "name": "Web search", "domain": "open web (LangSearch)",
+        "group": "Web", "types": {"web_tender", "web_request", "web_news"},
+    },
 }
 _CHANNEL_BY_TYPE = {t: cid for cid, ch in CHANNELS.items() for t in ch["types"]}
 
@@ -73,34 +82,30 @@ def channel_for(source_type: str) -> str | None:
 
 
 async def connections() -> list[dict[str, Any]]:
-    """Channels grouped for the Connections picker, with each channel's configured sources
-    and the result of their last crawl."""
-    specs = load_sources()
-    last: dict[str, CrawlLog] = {}
-    async with session_scope() as session:
-        for row in (await session.exec(select(CrawlLog).order_by(col(CrawlLog.ran_at).desc()))).all():
-            last.setdefault(row.url, row)
-
+    """The searchable channels (a searcher in search.py and a URL in sources.yaml), grouped for
+    the Connections picker. Channels without a keyword search are not offered."""
+    searches = load_searches()
     groups: dict[str, list[dict[str, Any]]] = {}
     for cid, ch in CHANNELS.items():
-        mine = [s for s in specs if s.type in ch["types"]]
-        if not mine and not searchable(cid):
+        if not searchable(cid):
             continue
-        runs = [last[s.url] for s in mine if s.url in last]
-        groups.setdefault(ch["group"], []).append({
+        item = {
             "id": cid,
             "name": ch["name"],
             "domain": ch["domain"],
             "connected": True,
-            # False: no site search (bot-protected listing, single fixed pages) — only the
-            # configured pages are read, so the page can't be used in a keyword search.
-            "searchable": searchable(cid),
-            "sources": len(mine),
-            "labels": [s.label or s.url for s in mine],
-            "last_run": max((r.ran_at for r in runs), default=None),
-            "ok": sum(r.ok for r in runs),
-            "failed": sum(not r.ok for r in runs),
-        })
+            "searchable": True,
+            "search_url": searches[cid]["url"],
+            "search_method": searches[cid].get("method"),
+        }
+        if cid == WEB_CHANNEL:
+            cfg = web.load_config()
+            item |= {"locations": cfg.locations, "default_locations": cfg.default_locations,
+                     "max_searches": cfg.max_searches,
+                     "phrasings": sum(len(v) for v in cfg.phrasings.values())}
+        elif cid == SAM_CHANNEL:
+            item["max_calls"] = sam.load_config().max_calls
+        groups.setdefault(ch["group"], []).append(item)
     return [{"group": g, "items": items} for g, items in groups.items()]
 
 
@@ -125,6 +130,7 @@ class Run:
     sources: list[str]
     fresh: bool
     total: int
+    locations: list[str] | None = None  # web search only; None = the configured default
     status: str = "running"  # running | done | failed
     done: int = 0
     current: str | None = None
@@ -160,22 +166,27 @@ def active_run() -> Run | None:
     return next((r for r in _runs.values() if r.status == "running"), None)
 
 
-def start_run(keywords: list[str], channel_ids: list[str], fresh: bool = True) -> Run:
-    """Start a background run for the selected channels. With keywords, each channel's site
-    is searched for each keyword (only searchable channels are allowed); without, the
-    channels' configured sources.yaml pages are re-read. Raises RunBusy / ValueError."""
-    types = types_for(channel_ids)  # validate first: a bad request is a 422 even while busy
+def start_run(
+    keywords: list[str], channel_ids: list[str], fresh: bool = True, locations: list[str] | None = None
+) -> Run:
+    """Start a background run: each selected channel's site is searched for each keyword
+    (only searchable channels are allowed); web search also uses `locations` (None = the
+    configured default, [] = no location). Raises RunBusy / ValueError."""
+    types_for(channel_ids)  # validate first: a bad request is a 422 even while busy
     keywords = [k.strip() for k in keywords if k.strip()]
-    if keywords:
-        unsearchable = [CHANNELS[c]["name"] for c in channel_ids if not searchable(c)]
-        if unsearchable:
-            raise ValueError(f"no keyword search for: {', '.join(unsearchable)}")
+    if not keywords:
+        raise ValueError("enter at least one keyword: only keyword searches are run")
+    unsearchable = [CHANNELS[c]["name"] for c in channel_ids if not searchable(c)]
+    if unsearchable:
+        raise ValueError(f"no keyword search for: {', '.join(unsearchable)}")
     active = active_run()
     if active:
         raise RunBusy(active)
-    # keyword runs only know their page count once the searches have run ("planned")
-    total = 0 if keywords else len([s for s in load_sources() if s.type in types])
-    run = Run(id=uuid.uuid4().hex[:12], keywords=keywords, sources=channel_ids, fresh=fresh, total=total)
+    # the page count is only known once the searches have run ("planned")
+    if locations is None and WEB_CHANNEL in channel_ids:
+        locations = web.load_config().default_locations
+    run = Run(id=uuid.uuid4().hex[:12], keywords=keywords, sources=channel_ids, fresh=fresh, total=0,
+              locations=locations if WEB_CHANNEL in channel_ids else None)
 
     def on_progress(event: str, spec: SourceSpec | None = None, **info: Any) -> None:
         if event == "searching":
@@ -191,13 +202,10 @@ def start_run(keywords: list[str], channel_ids: list[str], fresh: bool = True) -
 
     async def _go() -> None:
         try:
-            if keywords:
-                report = await ingest(
-                    keywords=keywords, channels=channel_ids, fresh=fresh, on_progress=on_progress,
-                    channel_names={c: CHANNELS[c]["name"] for c in channel_ids},
-                )
-            else:
-                report = await ingest(types=types, fresh=fresh, on_progress=on_progress)
+            report = await ingest(
+                keywords=keywords, channels=channel_ids, fresh=fresh, on_progress=on_progress,
+                locations=locations, channel_names={c: CHANNELS[c]["name"] for c in channel_ids},
+            )
             run.report = report.__dict__
             run.status = "done"
         except Exception as e:  # surfaced to the UI via GET /runs/{id}
@@ -220,13 +228,26 @@ def start_run(keywords: list[str], channel_ids: list[str], fresh: bool = True) -
 # --------------------------------------------------------------------------- requests (table rows)
 
 _LOCALE = {"GBP": "en-GB", "AED": "en-AE", "EUR": "en-IE", "USD": "en-US", "INR": "en-IN"}
-_COUNTRY = {"UK": "United Kingdom", "AE": "United Arab Emirates", "IN": "India"}
-_SIGNAL_TYPE = {"forum_post": "Forum", "news": "News", "competitor": "Competitor"}
+_COUNTRY = {"UK": "United Kingdom", "AE": "United Arab Emirates", "IN": "India", "US": "United States"}
+# currency shown for a tender that states no value currency of its own
+_COUNTRY_CURRENCY = {"UK": "GBP", "US": "USD", "AE": "AED", "UAE": "AED", "IN": "INR"}
+_SIGNAL_TYPE = {"forum_post": "Forum", "news": "News", "competitor": "Competitor", "buyer_request": "Buyer request"}
 
 
 def _source_name(source_type: str, url: str) -> str:
     cid = channel_for(source_type)
-    return CHANNELS[cid]["name"] if cid else urlparse(url).netloc
+    if cid == WEB_CHANNEL or not cid:  # web leads: the site they were found on
+        host = urlparse(url).netloc
+        return host[4:] if host.startswith("www.") else host
+    return CHANNELS[cid]["name"]
+
+
+def _evidence(raw: dict[str, Any] | None) -> dict[str, str] | None:
+    """keyword -> the sentence on the page that mentions it (web leads)."""
+    ev = raw.get("keyword_evidence") if isinstance(raw, dict) else None
+    if not isinstance(ev, dict):
+        return None
+    return {k: v for k, v in ev.items() if v} or None
 
 
 # Tender statuses that mean there is nothing left to bid on: OCDS planning/closed states, an
@@ -266,6 +287,7 @@ def _tender_row(t: Tender, today: date) -> dict[str, Any]:
     # The "deadline" column: the bid deadline while a tender is open, otherwise the date the
     # contract is next likely to be competed (renewal radar).
     due, due_kind = (t.tender_deadline, "closing") if open_now else (t.renewal_date, "renewal")
+    currency = t.value_currency or _COUNTRY_CURRENCY.get(t.country, "GBP")
     return {
         "id": f"tender-{t.id}", "lead_kind": "tender", "lead_id": t.id, "uid": t.uid,
         "type": "Tender" if open_now else "Renewal",
@@ -274,8 +296,8 @@ def _tender_row(t: Tender, today: date) -> dict[str, Any]:
         "sourceName": _source_name(t.source_type, t.source_url), "sourceUrl": t.source_url,
         "posted": t.published_date.isoformat() if t.published_date else None,
         "due": due.isoformat() if due else None, "dueKind": due_kind,
-        "value": t.value_amount, "currency": t.value_currency or "GBP",
-        "locale": _LOCALE.get(t.value_currency or "GBP", "en-GB"),
+        "value": t.value_amount, "currency": currency,
+        "locale": _LOCALE.get(currency, "en-GB"),
         "match": sc.score, "window": sc.window, "reasons": sc.reasons,
         "contactName": t.buyer_contact_name, "email": t.buyer_email, "phone": t.buyer_phone,
         "description": t.description, "products": t.d365_products, "serviceType": t.service_type,
@@ -283,7 +305,7 @@ def _tender_row(t: Tender, today: date) -> dict[str, Any]:
         "contractStart": t.contract_start.isoformat() if t.contract_start else None,
         "contractEnd": t.contract_end.isoformat() if t.contract_end else None,
         "extensionEnd": t.extension_end.isoformat() if t.extension_end else None,
-        "campaign": t.campaign, "extraction": t.extraction_method,
+        "campaign": t.campaign, "extraction": t.extraction_method, "evidence": _evidence(t.raw),
     }
 
 
@@ -305,7 +327,7 @@ def _signal_row(s: Signal, today: date) -> dict[str, Any]:
         "description": s.summary, "products": s.d365_products, "serviceType": s.intent,
         "keyFacts": s.key_facts, "deadlines": s.deadlines,
         "migration": f"{s.from_system} -> {s.to_system}" if s.from_system or s.to_system else None,
-        "campaign": s.campaign, "extraction": s.extraction_method,
+        "campaign": s.campaign, "extraction": s.extraction_method, "evidence": _evidence(s.raw),
     }
 
 

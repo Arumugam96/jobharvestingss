@@ -7,6 +7,7 @@ uses the main app's configured provider (LLMService).
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -40,10 +41,21 @@ class Settings(BaseSettings):
     # Keyword search (RFP Discovery "Run search"): at most this many results are read per
     # keyword per site, and tender searches only look at notices published this recently.
     search_max_results: int = 10
-    search_published_days: int = 365
+    search_published_days: int = 7
     # Page load / results wait for the browser-driven searches (Find a Tender, forum).
     search_timeout_ms: int = 45_000
-
+    # Web search (LangSearch, the "web-search" channel). The key is read from LANGSEARCH_API_KEY
+    # (or D365_LANGSEARCH_API_KEY) and only ever sent in LangSearch's Authorization header.
+    langsearch_api_key: str = Field(
+        default="", validation_alias=AliasChoices("D365_LANGSEARCH_API_KEY", "LANGSEARCH_API_KEY")
+    )
+    # SAM.gov (the "sam-gov" channel): the public API key from SAM.gov Account Details, read from
+    # SAM_API_KEY (or D365_SAM_API_KEY). SAM.gov takes it as a query parameter, so sam.py redacts
+    # it from every log line and error message.
+    sam_api_key: str = Field(default="", validation_alias=AliasChoices("SAM_API_KEY"))
+    # Web buyer requests and news older than this (by the date on the page) are dropped; web
+    # tenders are kept only while their closing date is still ahead.
+    web_lead_max_age_days: int = 90
 
 @lru_cache
 def get_settings() -> Settings:

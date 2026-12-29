@@ -141,12 +141,9 @@ def _tender_from(spec: SourceSpec, n: int, row: dict[str, Any], method: str) -> 
 async def extract_tender_listing(spec: SourceSpec, page: Page | None, ctx: ExtractContext) -> list[Tender]:
     blocked = _blocked_reason(page)
     if blocked:
-        manual = spec.manual.get("tenders") or []
-        if manual:
-            return [_tender_from(spec, n, {**t, "title": t["title"]}, "manual") for n, t in enumerate(manual)]
         raise ExtractionError(
             f"{spec.url} could not be read ({blocked}). The site is behind bot protection, which this tool does "
-            "not bypass. Add the visible tender details under `manual.tenders` in sources.yaml to include them."
+            "not bypass."
         )
 
     ext = await llm.extract(
@@ -375,33 +372,19 @@ def parse_competitor(markdown: str) -> dict[str, Any]:
 
 
 async def extract_competitor(spec: SourceSpec, page: Page | None, ctx: ExtractContext) -> list[Signal]:
-    manual = spec.manual or {}
     blocked = _blocked_reason(page)
     if blocked:
-        if not manual:
-            raise ExtractionError(
-                f"Competitor site could not be read ({blocked}); not bypassed. Add facts under `manual` in sources.yaml."
-            )
-        return [
-            Signal(
-                uid=spec.url, source_url=spec.url, source_type=spec.type, campaign=spec.campaign, kind="competitor",
-                country=spec.country, title=spec.label or manual.get("organisation") or spec.url,
-                organisation=manual.get("organisation"), summary=manual.get("summary"),
-                intent=manual.get("intent", "market_info"), d365_products=manual.get("d365_products", []),
-                key_facts=manual.get("key_facts", []) + [f"Not crawled automatically: {blocked}"],
-                extraction_method="manual", raw={"manual": manual},
-            )
-        ]
+        raise ExtractionError(f"Competitor site could not be read ({blocked}); not bypassed.")
 
     parsed = parse_competitor(page.markdown)
-    organisation = manual.get("organisation") or page.metadata.get("title")
-    summary = manual.get("summary") or parsed["tagline"] or page.metadata.get("description")
+    organisation = page.metadata.get("title")
+    summary = parsed["tagline"] or page.metadata.get("description")
     facts = [f"E-invoicing / tax offer: {o}" for o in parsed["offers"]]
     if parsed["regions"]:
         facts.append(f"Regions: {', '.join(parsed['regions'])}")
     if parsed["certifications"]:
         facts.append(f"Certifications shown: {', '.join(parsed['certifications'])}")
-    products = parsed["d365_products"] or manual.get("d365_products", [])
+    products = parsed["d365_products"]
     method = "rules"
 
     ext = await llm.extract(
@@ -422,7 +405,7 @@ async def extract_competitor(spec: SourceSpec, page: Page | None, ctx: ExtractCo
             + ext.key_facts
         )
 
-    intent = "e_invoicing" if parsed["offers"] or manual.get("intent") == "e_invoicing" else "market_info"
+    intent = "e_invoicing" if parsed["offers"] else "market_info"
     return [
         Signal(
             uid=spec.url, source_url=spec.url, source_type=spec.type, campaign=spec.campaign, kind="competitor",

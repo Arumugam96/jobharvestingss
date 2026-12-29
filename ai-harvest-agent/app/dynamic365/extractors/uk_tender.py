@@ -29,10 +29,19 @@ log = logging.getLogger(__name__)
 # 15-page attachment take many minutes to parse. Also pinned in app/core/logging_config.py.
 logging.getLogger("pdfminer").setLevel(logging.WARNING)
 
-FTS_API = "https://www.find-tender.service.gov.uk/api/1.0/ocdsRecordPackages/{ocid}"
-FTS_RELEASE_API = "https://www.find-tender.service.gov.uk/api/1.0/ocdsReleasePackages/{notice_id}"
-CF_API = "https://www.contractsfinder.service.gov.uk/api/rest/2/get_published_notice/json/{notice_id}"
 DOWNLOAD_DIR = get_settings().downloads_dir
+
+
+def _endpoint(channel: str, name: str) -> str:
+    """A detail-API URL from sources.yaml (searches.<channel>.endpoints.<name>). Looked up
+    before the API call, so a missing URL is an error for the notice, never silently replaced
+    by reading the page instead."""
+    from app.dynamic365.search import MissingEndpoint, endpoint
+
+    try:
+        return endpoint(channel, name)
+    except MissingEndpoint as e:
+        raise ExtractionError(str(e)) from None
 
 ServiceType = Literal["support", "implementation", "upgrade_migration", "consultancy", "partner_framework"]
 
@@ -353,11 +362,12 @@ async def _dates_from_linked_notice(ctx: ExtractContext, notice_url: str) -> dic
 
 async def extract_find_tender(spec: SourceSpec, page: Page | None, ctx: ExtractContext) -> list[Tender]:
     markdown = page.markdown if page and page.ok else ""
+    release_api, record_api = _endpoint("find-a-tender", "release_api"), _endpoint("find-a-tender", "record_api")
     ocid = find_ocid(spec.url, markdown)
     if not ocid and (notice_id := _notice_id(spec.url)):
         # The release API resolves a notice ID to its OCID without needing the page
         try:
-            resp = await ctx.http.get(FTS_RELEASE_API.format(notice_id=notice_id))
+            resp = await ctx.http.get(release_api.format(notice_id=notice_id))
             resp.raise_for_status()
             releases = resp.json().get("releases") or []
             ocid = (releases[0].get("ocid") if releases else None) or None
@@ -367,7 +377,7 @@ async def extract_find_tender(spec: SourceSpec, page: Page | None, ctx: ExtractC
     rows: list[dict[str, Any]] = []
     if ocid:
         try:
-            resp = await ctx.http.get(FTS_API.format(ocid=ocid))
+            resp = await ctx.http.get(record_api.format(ocid=ocid))
             resp.raise_for_status()
             records = resp.json().get("records") or []
             if records and records[0].get("compiledRelease"):
@@ -499,10 +509,11 @@ def parse_cf_markdown(md: str) -> dict[str, Any]:
 
 async def extract_contracts_finder(spec: SourceSpec, page: Page | None, ctx: ExtractContext) -> list[Tender]:
     fields: dict[str, Any] | None = None
+    notice_api = _endpoint("contracts-finder", "notice_api")
     notice_id = _cf_notice_id(spec.url)
     if notice_id:
         try:
-            resp = await ctx.http.get(CF_API.format(notice_id=notice_id))
+            resp = await ctx.http.get(notice_api.format(notice_id=notice_id))
             resp.raise_for_status()
             fields = map_cf_notice(resp.json())
         except Exception as e:
@@ -611,8 +622,6 @@ async def extract_attachment(spec: SourceSpec, page: Page | None, ctx: ExtractCo
     try:
         data, content_type, filename = await browser_download(ctx, spec.url)
     except ExtractionError as e:
-        if spec.manual:
-            return [_base_tender(spec, extraction_method="manual", **spec.manual)]
         raise ExtractionError(f"Could not fetch attachment: {e}") from e
 
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)

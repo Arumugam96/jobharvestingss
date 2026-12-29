@@ -1,6 +1,6 @@
 """Database tables (main app's PostgreSQL). Every extractor returns Tender and/or Signal rows.
 
-Separate SQLModel metadata from the app's `Base`; app/main.py's lifespan creates these three
+Separate SQLModel metadata from the app's `Base`; app/main.py's lifespan creates these
 tables (`d365_*`) with create_tables(). Not tenant-scoped: they hold public market data
 (procurement notices, news, forum posts) shared by every workspace.
 
@@ -62,7 +62,7 @@ class Tender(SQLModel, table=True):
     # Best estimate of when this will next be competed (computed in scoring.py)
     renewal_date: date | None = Field(default=None, index=True)
 
-    extraction_method: str = "rules"  # ocds_api | cf_api | rules | manual, with "+llm" when the LLM refined it
+    extraction_method: str = "rules"  # ocds_api | cf_api | rules, with "+llm" when the LLM refined it
     # Keywords whose site search found this row (accumulated by db.upsert across runs);
     # empty for rows that only came from the configured sources.yaml pages.
     search_keywords: list[str] = Field(default_factory=list, sa_column=Column(JSON))
@@ -101,6 +101,23 @@ class Signal(SQLModel, table=True):
     search_keywords: list[str] = Field(default_factory=list, sa_column=Column(JSON))  # see Tender
     raw: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
     fetched_at: datetime = Field(default_factory=_now, sa_column=_tz_column())
+
+
+class WebDomain(SQLModel, table=True):
+    """What web search has learned about a domain (web.py). `seller` domains (pages sorted as
+    vendor/partner marketing at least twice, never a lead) are skipped before any LLM call in
+    later runs; `lead_source` domains produced at least one saved lead (e.g. a tender site web
+    search uncovered). A lead always wins: a domain with a lead is never a seller."""
+
+    __tablename__ = "d365_web_domains"
+
+    id: int | None = Field(default=None, primary_key=True)
+    domain: str = Field(index=True, unique=True)
+    status: str = "unknown"  # unknown | seller | lead_source
+    vendor_hits: int = 0
+    lead_hits: int = 0
+    example_url: str | None = None
+    updated_at: datetime = Field(default_factory=_now, sa_column=_tz_column())
 
 
 class CrawlLog(SQLModel, table=True):

@@ -11,9 +11,16 @@ class SourceType:
 
 
 def registry() -> dict[str, SourceType]:
+    from app.dynamic365 import sam, web
     from app.dynamic365.extractors import forum, market, news_et, uk_tender
 
     return {
+        # SAM.gov notices: built from the API record the search returned (sam.py), no page fetch.
+        "us_sam": SourceType(sam.extract_sam_notice, prefetch=False),
+        # Pages kept by web search (web.py); one extractor, the lead type is in spec.hint.
+        "web_tender": SourceType(web.extract_web_lead),
+        "web_request": SourceType(web.extract_web_lead),
+        "web_news": SourceType(web.extract_web_lead),
         # Fetches its own listing over plain HTTP (browser only as a fallback).
         "et_news": SourceType(news_et.extract_et_topic, prefetch=False),
         "uk_tender_fts": SourceType(uk_tender.extract_find_tender),

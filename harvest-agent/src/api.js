@@ -1150,8 +1150,9 @@ function listQs(params) {
   return s ? `?${s}` : "";
 }
 
-/** GET /dynamic365/connections — channels for the Connections picker, grouped:
- * [{ group, items: [{ id, name, domain, connected, sources, labels, last_run, ok, failed }] }]. */
+/** GET /dynamic365/connections — the searchable channels for the Connections picker, grouped:
+ * [{ group, items: [{ id, name, domain, connected, searchable, search_url, search_method }] }].
+ * The "web-search" item also has { locations, default_locations, max_searches }. */
 export function getD365Connections() {
   return request("/dynamic365/connections");
 }
@@ -1162,11 +1163,22 @@ export function getD365Requests({ keywords = [], sources = [] } = {}) {
   return request(`/dynamic365/requests${listQs({ keywords, sources })}`);
 }
 
-/** POST /dynamic365/runs — start a background crawl { keywords, sources, fresh }. Returns the run
+/** POST /dynamic365/runs — start a background crawl { keywords, sources, fresh, locations }.
+ * `locations` (web search only) is added to its search phrasings; leave it undefined for the
+ * server's default (United Arab Emirates), [] for no location. Returns the run
  * ({ id, status, done, total, current, report, error, … }). 409 while another run is active —
  * the body's `detail.run` is that run, so the caller can follow it instead. */
-export function startD365Run({ keywords, sources, fresh = true }) {
-  return request("/dynamic365/runs", { method: "POST", body: JSON.stringify({ keywords, sources, fresh }) });
+export function startD365Run({ keywords, sources, fresh = true, locations }) {
+  return request("/dynamic365/runs", {
+    method: "POST",
+    body: JSON.stringify({ keywords, sources, fresh, ...(locations ? { locations } : {}) }),
+  });
+}
+
+/** GET /dynamic365/web-domains — what web search learned: seller domains it now skips and
+ * sites that produced leads: [{ domain, status, vendor_hits, lead_hits, example_url }]. */
+export function getD365WebDomains() {
+  return request("/dynamic365/web-domains");
 }
 
 /** GET /dynamic365/runs/{id} — poll one run. 404 after an API restart (runs are in memory). */

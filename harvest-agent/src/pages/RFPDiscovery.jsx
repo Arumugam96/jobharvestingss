@@ -85,6 +85,14 @@ const orderKeywords = (list) => [...list].sort((a, b) => b.starred - a.starred);
  * search for the required keywords) next to the RFP crawl. Its leads are
  * scraped_jobs rows (source "LinkedIn Feed") mapped onto this table's row shape.
  * ------------------------------------------------------------------------- */
+/* Web search (dynamic365 "web-search" channel): open-web LangSearch searches. Each picked
+ * location is added to its search phrasings; the server sends the choices and the default
+ * (United Arab Emirates) with GET /dynamic365/connections, plus its per-run search cap. */
+const WEB_ID = 'web-search';
+// Channels with their own summary line in the run report (not one line per keyword search)
+const RUN_CHANNEL_IDS = [WEB_ID, 'sam-gov'];
+const WEB_LEAD_TYPES = [['tender', 'tender'], ['buyer_request', 'buyer request'], ['buying_news', 'news item']];
+
 const LI_ID = 'linkedin-posts';
 const LI_SOURCE = {
   id: LI_ID, name: 'LinkedIn posts', domain: 'linkedin.com', searchable: true, linkedin: true,
@@ -625,6 +633,16 @@ const CSS = `
 .rfpd-limode select{height:30px;padding:0 8px;border:1px solid ${T.border};border-radius:7px;background:#fff;
   color:${T.text};font-family:inherit;font-size:12.5px;}
 .rfpd-limode.is-warn{border-color:#FDE68A;background:#FFFBEB;color:#B45309;}
+.rfpd-locs{display:flex;flex-wrap:wrap;align-items:center;gap:7px;}
+.rfpd-loc{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 11px;border-radius:999px;
+  border:1px solid ${T.border};background:#fff;color:${T.muted};font-family:inherit;font-size:12.5px;cursor:pointer;transition:.12s;}
+.rfpd-loc:hover{border-color:${T.primary};color:${T.primary};}
+.rfpd-loc.is-on{border-color:${T.primary};background:#EFF6FF;color:${T.primary};font-weight:600;}
+.rfpd-locinput{height:28px;min-width:150px;padding:0 10px;border:1px dashed ${T.border};border-radius:999px;
+  font-family:inherit;font-size:12.5px;color:${T.text};outline:0;background:transparent;}
+.rfpd-locinput:focus{border-color:${T.primary};border-style:solid;}
+.rfpd-webplan{margin-top:10px;font-size:12px;color:${T.muted};}
+.rfpd-webplan b{color:${T.text};font-weight:600;}
 
 /* connections */
 .rfpd-sel{position:relative;}
@@ -882,6 +900,9 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   const searchRef = useRef(null);
   const allSources = useMemo(() => sourceGroups.flatMap((g) => g.items), [sourceGroups]);
   const sourceById = useMemo(() => Object.fromEntries(allSources.map((s) => [s.id, s])), [allSources]);
+  /* web search locations: null until the connections load, then the server's default (UAE) */
+  const [locations, setLocations] = useState(null);
+  const [locDraft, setLocDraft] = useState('');
 
   /* results + the backend run being followed */
   const [view, setView] = useState('results'); // results (landing list) | search (new request)
@@ -947,6 +968,8 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
         getActiveRun().catch(() => null),
       ]);
       setSourceGroups([...groups, LI_GROUP]);
+      const webSource = groups.flatMap((g) => g.items).find((s) => s.id === WEB_ID);
+      setLocations((prev) => prev ?? (webSource?.default_locations || []));
       setD365Rows(rows);
       setLiRows(li.rows);
       if (!pickedRef.current) {
@@ -1322,6 +1345,27 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   const unsearchable = allSources.filter((s) => !s.searchable).length;
   const liPicked = selected.includes(LI_ID);
   const d365Sources = selected.filter((id) => id !== LI_ID);
+  // web search: picked locations, the choices offered, and how many of its searches will run
+  const webSource = sourceById[WEB_ID];
+  const webPicked = selected.includes(WEB_ID);
+  const pickedLocations = locations || [];
+  const locationChoices = uniq([...(webSource?.locations || []), ...pickedLocations]);
+  const webPossible = (webSource?.phrasings || 0) * Math.max(pickedLocations.length, 1)
+    * Math.max(requiredKeywords.length, 1);
+  const webWillRun = Math.min(webPossible, webSource?.max_searches ?? webPossible);
+  const toggleLocation = (loc) => setLocations((prev) => {
+    const cur = prev || [];
+    return cur.includes(loc) ? cur.filter((l) => l !== loc) : [...cur, loc];
+  });
+  const addLocation = (text) => {
+    const loc = text.trim().replace(/\s+/g, ' ');
+    setLocDraft('');
+    if (!loc) return;
+    setLocations((prev) => {
+      const cur = prev || [];
+      return cur.some((l) => l.toLowerCase() === loc.toLowerCase()) ? cur : [...cur, loc];
+    });
+  };
   // LinkedIn drives the shared harvest browser: one harvest at a time, app-wide
   const liBlocked = liPicked && harvestRunning && !liRunning;
   const ready = requiredKeywords.length > 0 && selected.length > 0 && !liBlocked;
@@ -1343,6 +1387,8 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
     setDraft('');
     pick([]);
     setQuery('');
+    setLocations(webSource?.default_locations || []);
+    setLocDraft('');
   };
 
   /** RFP crawl over the picked dynamic365 channels. */
@@ -1394,7 +1440,10 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
 
     // hand off to the host router when one is wired up, otherwise run it here
     if (onSearch) {
-      const handled = onSearch({ keywords: kws, sources: selected, linkedinMode: liPicked ? liMode : null });
+      const handled = onSearch({
+        keywords: kws, sources: selected, linkedinMode: liPicked ? liMode : null,
+        locations: webPicked ? pickedLocations : undefined,
+      });
       if (handled === true) return;
     }
 
@@ -1409,7 +1458,9 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
     setLastRun(null);
     setLiReport(null);
     await Promise.all([
-      d365Sources.length ? startRfpCrawl({ keywords: kws, sources: d365Sources }) : null,
+      d365Sources.length
+        ? startRfpCrawl({ keywords: kws, sources: d365Sources, ...(webPicked ? { locations: pickedLocations } : {}) })
+        : null,
       liPicked ? startLinkedinSearch(kws) : null,
     ]);
   };
@@ -1697,9 +1748,52 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
               {lastRun.finished_at && lastRun.started_at
                 ? ` in ${fmtSecs(Date.parse(lastRun.finished_at) - Date.parse(lastRun.started_at))}`
                 : ''}.
-              {report.searches?.length > 0 && (
+              {report.by_keyword && Object.keys(report.by_keyword).length > 0 && (
+                <div style={{ marginTop: 2 }}>
+                  {Object.entries(report.by_keyword)
+                    .map(([kw, counts]) => {
+                      const parts = Object.entries(counts).map(([type, n]) => `${n} ${type.toLowerCase()}${n === 1 ? '' : 's'}`);
+                      return `“${kw}”: ${parts.length ? parts.join(', ') : '0 found'}`;
+                    })
+                    .join(' · ')}
+                </div>
+              )}
+              {report.web && (
+                <div style={{ marginTop: 2 }}>
+                  Web search: {report.web.run} of {report.web.planned} search{report.web.planned === 1 ? '' : 'es'}
+                  {report.web.skipped_by_cap > 0 ? ` (capped at ${report.web.cap})` : ''}
+                  {report.web.locations?.length ? ` · ${report.web.locations.join(', ')}` : ' · no location'}
+                  {' '}· {report.web.unique} distinct result{report.web.unique === 1 ? '' : 's'}, kept for reading:{' '}
+                  {WEB_LEAD_TYPES.map(([key, label]) => {
+                    const n = report.web.kept?.[key] || 0;
+                    return `${n} ${label}${n === 1 ? '' : 's'}`;
+                  }).join(', ')}
+                  {report.web.official_links ? `, ${report.web.official_links} official tender link${report.web.official_links === 1 ? '' : 's'}` : ''}
+                  {Object.keys(report.web.dropped || {}).length > 0 && (
+                    <> · left out: {Object.entries(report.web.dropped).map(([why, n]) => `${n} ${why}`).join(', ')}</>
+                  )}
+                  {report.web.new_seller_domains?.length > 0 && (
+                    <> · now skipped as sellers: {report.web.new_seller_domains.join(', ')}</>
+                  )}
+                </div>
+              )}
+              {report.sam && (
+                <div style={{ marginTop: 2 }}>
+                  SAM.gov: {report.sam.calls} of {report.sam.budget} API call{report.sam.budget === 1 ? '' : 's'} used
+                  {' '}({report.sam.title_searches} title search{report.sam.title_searches === 1 ? '' : 'es'},
+                  {' '}{report.sam.naics_pulls} NAICS pull{report.sam.naics_pulls === 1 ? '' : 's'},
+                  {' '}{report.sam.descriptions_read} description{report.sam.descriptions_read === 1 ? '' : 's'} read)
+                  {' '}· {report.sam.notices_seen} notice{report.sam.notices_seen === 1 ? '' : 's'} seen,
+                  {' '}{report.sam.kept} mention the keyword
+                  {Object.keys(report.sam.dropped || {}).length > 0 && (
+                    <> · left out: {Object.entries(report.sam.dropped).map(([why, n]) => `${n} ${why}`).join(', ')}</>
+                  )}
+                </div>
+              )}
+              {report.searches?.some((s) => !RUN_CHANNEL_IDS.includes(s.channel)) && (
                 <div style={{ marginTop: 2 }}>
                   {report.searches
+                    .filter((s) => !RUN_CHANNEL_IDS.includes(s.channel))
                     .map((s) => {
                       const site = `${sourceById[s.channel]?.name || s.channel} “${s.keyword}”`;
                       if (s.error) return `${site}: search failed`;
@@ -1723,6 +1817,20 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                         {/^https?:/.test(f.url)
                           ? <a className="rfpd-clink" href={f.url} target="_blank" rel="noreferrer">{f.url}</a>
                           : <b>{f.url}</b>} — {f.error}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+              {report.dropped?.length > 0 && (
+                <details style={{ marginTop: 4 }}>
+                  <summary style={{ cursor: 'pointer' }}>
+                    {report.dropped.length} page{report.dropped.length === 1 ? '' : 's'} read but not kept
+                  </summary>
+                  <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                    {report.dropped.map((d) => (
+                      <li key={`${d.url}|${d.reason}`}>
+                        <a className="rfpd-clink" href={d.url} target="_blank" rel="noreferrer">{d.url}</a> — {d.reason}
                       </li>
                     ))}
                   </ul>
@@ -2021,6 +2129,54 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
               </div>
             )}
           </section>
+
+          {/* ── Field 3 · Locations (web search only) ────────────────────── */}
+          {webPicked && webSource && (
+            <section className="rfpd-field">
+              <div className="rfpd-label">
+                <Search size={14} strokeWidth={2.2} />
+                Web search locations
+                <span className="rfpd-count">{pickedLocations.length || 'no'} picked</span>
+              </div>
+              <p className="rfpd-hint">
+                Web search adds each picked location to its searches (e.g. “invitation to tender
+                Dynamics 365 United Arab Emirates”). Pick none to search without a location.
+              </p>
+              <div className="rfpd-locs" role="group" aria-label="Web search locations">
+                {locationChoices.map((loc) => {
+                  const on = pickedLocations.includes(loc);
+                  return (
+                    <button type="button" key={loc} className={`rfpd-loc${on ? ' is-on' : ''}`}
+                      aria-pressed={on} onClick={() => toggleLocation(loc)}>
+                      {on && <Check size={11} strokeWidth={3} />}
+                      {loc}
+                    </button>
+                  );
+                })}
+                <input
+                  className="rfpd-locinput"
+                  value={locDraft}
+                  placeholder="+ Add a location"
+                  aria-label="Add a location"
+                  onChange={(e) => setLocDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ',') {
+                      e.preventDefault();
+                      addLocation(locDraft);
+                    }
+                  }}
+                  onBlur={() => locDraft.trim() && addLocation(locDraft)}
+                />
+              </div>
+              <div className="rfpd-webplan">
+                Runs <b>{webWillRun}</b> web search{webWillRun === 1 ? '' : 'es'}
+                {webPossible > webWillRun
+                  ? ` of ${webPossible} possible (capped at ${webSource.max_searches} per run; the least important phrasings are left out)`
+                  : ''}
+                {' '}· tender, buyer-request and news phrasings for each required keyword.
+              </div>
+            </section>
+          )}
 
           </div>
 
