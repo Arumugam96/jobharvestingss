@@ -8,9 +8,10 @@ What this agent keeps
 ─────────────────────
 Posts by (or about) the hiring company itself — a direct client or a GCC (global
 capability / captive centre); the LLM decides keep vs drop and labels which:
-  • urgent_direct_hiring: the company is hiring IT people with a high or
-    immediate need — urgent / immediate joiners, many positions, bulk or
+  • urgent_direct_hiring (hot lead): the company is hiring IT people with a high
+    or immediate need — urgent / immediate joiners, many positions, bulk or
     drive hiring, a new team or centre being built.
+  • direct_hiring (warm lead): the company has a routine IT opening.
   • vendor_registration: the company is empanelling / onboarding staffing or
     recruitment vendors or partners.
   • vendor_requirement: the company shares a contract / C2C / C2H / third-party
@@ -28,16 +29,22 @@ lead. Posts the LLM never judged (call cap reached, LLM down, an error) are stor
 unprocessed with the post text, author and URL only — never invented details.
 
 With LINKEDIN_FEED_KEEP_ALL off, these are dropped (reason only in feed_diag.json):
-posts without vendor/hiring keywords, routine low-urgency hiring, job seekers,
+posts without vendor/hiring keywords, job seekers,
 commentary and ads, staffing firms' bench / hotlist marketing, empty extractions.
+
+Small companies (up to 200 employees, the UI's "Small" tier) are never stored,
+whatever the post says and whatever LINKEDIN_FEED_KEEP_ALL is. Unknown size is kept.
+
+Repeats: a post already stored by an earlier run (same post URL, or same author and
+text when LinkedIn gives no URL or a new one) is skipped before any LLM call.
 
 Staffing / recruitment firms (company-size rule, _drop_staffing_companies): a post
 by a staffing firm that otherwise passes every classifier gate is extracted and
 judged AFTER company enrichment has looked up its size —
   • above 500 employees → kept as a normal lead;
   • size unknown        → kept, flagged;
-  • 500 or fewer        → flagged with LINKEDIN_FEED_KEEP_ALL, else dropped.
-Leads whose fate depends on that rule are not saved incrementally; the route's
+  • 500 or fewer        → dropped.
+Leads whose fate depends on a size rule are not saved incrementally; the route's
 final replace_run_jobs reconcile writes them, so a dropped one is never stored.
 
 Where it reads posts (the `mode` argument)
@@ -113,7 +120,7 @@ from app.agents.linkedin_agent import (
     _scrape_linkedin_company_card_text,
     _wait_for_page_text_stable,
 )
-from app.core.company_size import normalize_company_size, parse_company_size_band
+from app.core.company_size import band_to_tier, normalize_company_size, parse_company_size_band
 from app.core.location import parse_location
 from app.agents.linkedin_lead_agent import _clean_mailto
 from app.agents.prospect_intelligence_agent import _HIRING_DOMAIN_MAP, _classify_hiring_domain
@@ -150,7 +157,7 @@ _PERSIST_BATCH = 5
 # and extraction stages). False = KEEP a staffing firm whose company size is above
 # 500 employees (decided in _drop_staffing_companies, after company enrichment has
 # filled the size); one whose size is unknown is kept flagged for review, and one
-# with ≤ 500 employees is flagged (LINKEDIN_FEED_KEEP_ALL) or dropped.
+# with ≤ 500 employees is dropped.
 _DROP_ALL_STAFFING_FIRMS = False
 _STAFFING_KEEP_MIN_EMPLOYEES = 501   # band lower bound ≥ 501 ⇔ "above 500"
 
@@ -550,6 +557,33 @@ def _is_candidate(text: str) -> bool:
     )
 
 
+_ORIGINAL_POST_MARK = "--- Original post ---"
+# LinkedIn's own text around a post when only the whole card's text could be read:
+# "Feed post <author> <headline> 29m • Edited • Follow …" and "… 12 reactions Like
+# Comment Repost Send". Both change between two readings of the same post.
+_POST_HEADER_RE = re.compile(
+    r"^Feed post\b.{0,600}?\s\d+\s?(?:s|m|h|d|w|mo|yr|y)\s*•(?:\s*Edited\s*•)?"
+    r"(?:\s*(?:Follow|Following|Connect|Join|Subscribe)\b)?", re.IGNORECASE)
+_POST_FOOTER_RE = re.compile(
+    r"(?:\s\d[\d,]*\s+(?:reactions?|comments?|reposts?)\b[\s\d,•·]*)*"
+    r"\sLike\s+Comment\s+(?:Repost|Share)\b.*$", re.IGNORECASE)
+_MIN_REPEAT_TEXT = 40  # shorter texts are too generic to call two posts the same
+
+
+def post_text_key(text: str) -> str:
+    """Comparison form of a post's text (raw, or a stored feed row's job_description):
+    LinkedIn's header / footer removed, words only, lowercase. "" when too short. The
+    whole text counts, so two openings sharing the same intro stay different posts."""
+    body = _clean((text or "").split(_ORIGINAL_POST_MARK)[-1])[:_POST_TEXT_MAX_CHARS]
+    body = _POST_FOOTER_RE.sub("", _POST_HEADER_RE.sub("", body))
+    key = " ".join(re.findall(r"\w+", body.lower()))
+    return key if len(key) >= _MIN_REPEAT_TEXT else ""
+
+
+def _author_key(name: str) -> str:
+    return _clean(name or "").lower()
+
+
 def _search_url(query: str, date_posted: str = "") -> str:
     """LinkedIn post-search URL for `query`, newest first, optionally limited to a
     date window (past-24h / past-week / past-month; anything else = any time)."""
@@ -935,6 +969,9 @@ class LinkedInFeedAgent:
         self._keep_all         = bool(getattr(s, "linkedin_feed_keep_all", True))
         # Post URLs an admin rejected earlier (skip_post_urls): skipped, never stored again.
         self._skip_urls: set[str] = set()
+        # Posts already stored by earlier runs (skip_saved_posts), plus this run's own.
+        self._saved_urls: set[str] = set()
+        self._saved_texts: set[tuple[str, str]] = set()  # (author key, post_text_key)
 
         # Per-source collection counts ("feed", "search: <q>") for the diagnostic.
         self._source_counts: dict[str, int] = {}
@@ -1101,9 +1138,8 @@ class LinkedInFeedAgent:
                 )
 
         # ── Phase 3b: company-size rule for staffing firms ─────────────────────
-        # Keep (>500 employees), flag for review (size unknown / ≤500 with
-        # LINKEDIN_FEED_KEEP_ALL) or drop. The route's final
-        # reconcile writes the result (flags included) and removes dropped rows.
+        # Drops small companies too. For staffing firms: keep (>500 employees), flag for
+        # review (size unknown) or drop. The route's final reconcile writes the result.
         leads = self._drop_staffing_companies(leads)
 
         logger.info(
@@ -1539,6 +1575,38 @@ class LinkedInFeedAgent:
         review (scraped_jobs.rejected_at). Compared by permalink, before any LLM call."""
         self._skip_urls = {u for u in (urls or ()) if u}
 
+    def skip_saved_posts(self, urls, posts) -> None:
+        """Posts earlier runs already stored: permalinks, and (author, job_description)
+        pairs that catch a post with no URL or one posted again under a new URL."""
+        self._saved_urls = {u for u in (urls or ()) if u}
+        self._saved_texts = set()
+        for author, description in posts or ():
+            self._remember_text(author, post_text_key(description))
+
+    def _remember_text(self, author: str, key: str) -> None:
+        if key:
+            # The author-less entry matches a later reading that has no author name.
+            self._saved_texts |= {(_author_key(author), key), ("", key)}
+
+    @staticmethod
+    def _text_keys(raw: dict, text: str) -> set[str]:
+        """The post's text keys: a stored description holds its body or the whole card."""
+        return {k for k in (post_text_key(raw.get("text") or ""), post_text_key(text)) if k}
+
+    def _is_repeat(self, raw: dict, text: str) -> bool:
+        """True when this post is already stored, or already a lead of this run."""
+        author = _author_key(raw.get("author_name", ""))
+        return self._permalink(raw.get("urn", "")) in self._saved_urls or any(
+            (author, k) in self._saved_texts for k in self._text_keys(raw, text))
+
+    def _remember_post(self, raw: dict, text: str) -> None:
+        """Called once a post became a lead — not before, so a second copy of a post
+        whose LLM call failed still gets its chance."""
+        if url := self._permalink(raw.get("urn", "")):
+            self._saved_urls.add(url)
+        for k in self._text_keys(raw, text):
+            self._remember_text(raw.get("author_name", ""), k)
+
     async def _process_posts(
         self,
         raw_posts: list[dict],
@@ -1598,6 +1666,17 @@ class LinkedInFeedAgent:
                 diag.append(rec)
                 logger.info("linkedin_feed_post_skipped_rejected", idx=idx, urn=rec["urn"][:40])
                 continue
+
+            if self._is_repeat(raw, text):
+                rec["stage"] = "skipped_already_saved"
+                diag.append(rec)
+                logger.info("linkedin_feed_post_skipped_repeat", idx=idx, urn=rec["urn"][:40],
+                            author=rec["author"][:60])
+                continue
+
+            if on_status and idx and idx % _PERSIST_BATCH == 0:
+                await on_status(
+                    f"Checking posts… {idx}/{len(raw_posts)}, {len(leads)} leads found")
 
             keyword_match = _is_candidate(text)
             # LINKEDIN_FEED_KEEP_ALL stores IT posts only: a post with no IT term at
@@ -1671,7 +1750,7 @@ class LinkedInFeedAgent:
                     rejected = not keeper and not deferred
                     # The LLM says it is not an IT post: dropped even with
                     # LINKEDIN_FEED_KEEP_ALL (an empty reply is unknown → kept flagged).
-                    not_it = bool(classification) and not classification.get("it_relevance")
+                    not_it = classification.get("it_relevance") is False
                     drop_stage = ""
                     if rejected:
                         drop_stage = (
@@ -1769,8 +1848,9 @@ class LinkedInFeedAgent:
 
             diag.append(rec)
             leads.append(lead)
-            if lead.staffing_signal:
-                # Kept, flagged or dropped by the size rule after enrichment — saved by
+            self._remember_post(raw, text)
+            if self._awaits_size_check(lead):
+                # Kept, flagged or dropped by the size rules after enrichment — saved by
                 # the route's final reconcile only, so a dropped one is never stored.
                 continue
             pending.append(lead)
@@ -1884,6 +1964,15 @@ class LinkedInFeedAgent:
                 return f"name_match:{key}"
         return ""
 
+    def _awaits_size_check(self, lead: FeedLead) -> bool:
+        """Whether _drop_staffing_companies may still drop ``lead``: it looks like a
+        staffing firm, is small, or its size is only known after company enrichment."""
+        return bool(
+            lead.staffing_signal
+            or band_to_tier(lead.company_size) == "Small"
+            or (self._company_enrich and lead.company and not lead.company_size)
+        )
+
     def _is_vendor_ask_off(self, c: dict) -> bool:
         """A vendor ask (empanelment / vendor requirement) while LINKEDIN_FEED_KEEP_VENDOR_ASKS
         is off — dropped, and recorded as such in feed_diag.json."""
@@ -1979,26 +2068,16 @@ class LinkedInFeedAgent:
         )
 
     def _is_keeper(self, c: dict) -> bool:
-        """Accept only an IT prospect company above the confidence gate: never a
-        staffing firm; every kept post must be IT-related (it_relevance); urgent direct
-        hiring must also show a HIGH need. Vendor asks are kept only when
-        LINKEDIN_FEED_KEEP_VENDOR_ASKS is on."""
-        try:
-            conf = float(c.get("confidence", 0.0) or 0.0)
-        except (TypeError, ValueError):
-            conf = 0.0
-        cat = c.get("category")
-        urgency = str(c.get("hiring_urgency") or "").strip().lower()
-        if self._is_vendor_ask_off(c):
+        """Accept an IT post (it_relevance) whose resolved review status is a hot or warm
+        lead — the label the admin sees decides, so a warm lead is never rejected.
+        resolve_llm_status already turns staffing firms and low confidence into other
+        statuses. Vendor asks are kept only when LINKEDIN_FEED_KEEP_VENDOR_ASKS is on."""
+        if not c.get("it_relevance"):
             return False
-        return bool(
-            c.get("is_prospect")
-            and not c.get("is_staffing_firm")
-            and cat in _KEEPER_CATEGORIES
-            and c.get("it_relevance")
-            and (cat in _VENDOR_ASK_CATEGORIES or urgency == "high")
-            and conf >= self._min_confidence
-        )
+        status = fs.resolve_llm_status(c, self._min_confidence)
+        if status == fs.VENDOR_OPPORTUNITY:
+            return bool(self._keep_vendor_asks and c.get("is_prospect"))
+        return status in (fs.HOT_LEAD, fs.WARM_LEAD)
 
     @staticmethod
     def _post_context(raw: dict) -> str:
@@ -2026,43 +2105,50 @@ class LinkedInFeedAgent:
         if self._keep_vendor_asks:
             prospect_rule = (
                 '"is_prospect": bool (true ONLY if the company that needs the people is a '
-                "DIRECT EMPLOYER (not a staffing firm) AND either has a high hiring need or "
-                "openly asks for staffing vendors / partners — so an IT staffing company could "
-                "partner with it), "
+                "DIRECT EMPLOYER (not a staffing firm) AND either is hiring IT people, "
+                "urgently or not, or openly asks for staffing vendors / partners — so an IT "
+                "staffing company could partner with it), "
             )
             target = (
-                "companies with a high or immediate IT hiring need, or companies asking for "
-                "staffing vendors"
+                "companies hiring IT people, urgently (hot lead) or routinely (warm lead), or "
+                "companies asking for staffing vendors"
             )
         else:
             prospect_rule = (
                 '"is_prospect": bool (true ONLY if a DIRECT EMPLOYER (not a staffing firm) is '
-                "itself hiring IT people with a HIGH or immediate need. A post asking for "
+                "itself hiring IT people, whether the need is urgent (hot_lead) or a routine "
+                "opening (warm_lead). A post asking for "
                 "vendors, agencies or partners, or sharing a C2C / C2H requirement, is NOT a "
                 "prospect — label it vendor_registration / vendor_requirement and set false), "
             )
             target = (
-                "companies that are themselves hiring IT people with a high or immediate "
-                "need. Staffing-partnership posts (vendor empanelment, C2C / C2H "
-                "requirements, 'looking for staffing partners') are NOT what we want"
+                "companies that are themselves hiring IT people, urgently (hot lead) or with "
+                "a routine opening (warm lead). Staffing-partnership posts (vendor "
+                "empanelment, C2C / C2H requirements, 'looking for staffing partners') are NOT what we want"
             )
         schema = (
             '{"is_staffing_firm": bool (true if the poster or the company posting is a '
             "staffing / recruitment / manpower / placement agency, an IT consultancy that "
             "supplies contractors, or a prime vendor / implementation partner passing on "
             "its CLIENT's requirement. Tells: the poster headline names a staffing, "
-            "recruitment, manpower, consulting or 'solutions' firm, or a role like IT "
+            "recruitment, manpower or contract-consulting firm, or a role like IT "
             "recruiter / bench sales / US IT recruiter at an agency; the post says 'for our "
             "client', 'for one of our clients', 'end client', 'implementation partner', "
-            "'prime vendor', C2C, W2, bench or hotlist. Judge from the headline and the post), "
+            "'prime vendor', C2C, W2, bench or hotlist. NOT a tell by itself: a company name with "
+            "'Solutions', 'Technologies' or 'Services', or a poster who is an HR / talent "
+            "acquisition person hiring for their OWN company -> false. Judge from the "
+            "headline and the post), "
             '"hiring_urgency": "high" | "normal" | "none" (high = an immediate or large '
             "need stated in the post: urgent, immediate joiners, ASAP, many positions or "
             "roles at once, bulk / drive hiring, a new team, office or centre being built, "
             "a deadline to fill; normal = routine single opening; none = not hiring), "
             f"{prospect_rule}"
-            '"it_relevance": bool (true if the roles or services are IT / software / '
-            "technology: developers, data, cloud/DevOps, QA, SAP/Salesforce/ServiceNow, "
-            "cybersecurity, IT support, etc.), "
+            '"it_relevance": bool (judge the ROLES being hired, not the company\'s '
+            "industry. true if at least one role is IT / software / technology: developers, "
+            "data, AI, cloud/DevOps, QA, SAP/Salesforce/ServiceNow, cybersecurity, IT "
+            "support, technical architect or IT project manager, etc. — also at a bank, "
+            "hospital or factory. false if every role is non-IT (sales, HR, recruiter, "
+            "accounts, nurse, civil / mechanical / electrical), even at an IT company), "
             f'"category": one of {list(_FEED_CATEGORIES)} (urgent_direct_hiring = a direct '
             "employer hiring with a HIGH need; direct_hiring = a direct employer with a "
             "routine need; vendor_registration = a direct employer inviting staffing / "
@@ -2075,7 +2161,7 @@ class LinkedInFeedAgent:
             "event; others as named), "
             f'"review_status": one of {list(fs.LLM_STATUSES)} — the label an admin '
             f"reviewing this post sees: {_STATUS_PROMPT}, "
-            '"confidence": number between 0 and 1 (your confidence in is_prospect), '
+            '"confidence": number between 0 and 1 (how sure you are of review_status), '
             '"reason": str (one short sentence explaining review_status)}'
         )
         system = (
@@ -2095,8 +2181,11 @@ class LinkedInFeedAgent:
             "recruiter at a staffing company -> staffing_firm_post. 'We are empanelling "
             "recruitment agencies for our IT hiring' -> vendor_registration. 'Looking for "
             "staffing partners to work with us on C2C requirements' by a staffing company "
-            "-> vendor_marketing. 'We have one opening for a Java developer, apply here' -> "
-            "direct_hiring. 'Our bench: 5 Java consultants available' -> vendor_marketing. "
+            "-> vendor_marketing. 'We have one opening for a Java developer, apply here' by the "
+            "company's own HR -> direct_hiring, warm_lead, is_prospect true. 'Our bank needs "
+            "a data analyst' -> direct_hiring, warm_lead, it_relevance true. 'Our software "
+            "company is hiring HR and sales executives' -> it_relevance false. "
+            "'Our bench: 5 Java consultants available' -> vendor_marketing. "
             "A promoted post can still be a prospect. Return only the schema fields, no "
             "commentary."
         )
@@ -2242,6 +2331,8 @@ class LinkedInFeedAgent:
             opportunity = "urgent_direct_hiring"
         elif opportunity not in _KEEPER_CATEGORIES:
             opportunity = category if category in _KEEPER_CATEGORIES else "vendor_requirement"
+        if fs.resolve_llm_status(classification, self._min_confidence) == fs.WARM_LEAD:
+            opportunity = "direct_hiring"  # a routine opening is not labelled urgent
         requester = _s("requester_type").lower()
         if requester not in _REQUESTER_TYPES:
             requester = "unknown"
@@ -2258,6 +2349,8 @@ class LinkedInFeedAgent:
             job_title = "Vendor empanelment / registration"
         elif opportunity == "urgent_direct_hiring":
             job_title = "Urgent IT hiring"
+        elif opportunity == "direct_hiring":
+            job_title = "IT hiring"
         else:
             job_title = "Contract staffing requirement"
 
@@ -2312,7 +2405,7 @@ class LinkedInFeedAgent:
         description = "\n".join(
             [_s("requirement_summary")]
             + [f"{k}: {v}" for k, v in details if v]
-            + ["", "--- Original post ---", body[:_POST_TEXT_MAX_CHARS]]
+            + ["", _ORIGINAL_POST_MARK, body[:_POST_TEXT_MAX_CHARS]]
         ).strip()[:20_000]
 
         description_html = _build_description_html(
@@ -2570,19 +2663,21 @@ class LinkedInFeedAgent:
     # ── Stage 5: staffing-industry check ────────────────────────────────────────
 
     def _drop_staffing_companies(self, leads: list[FeedLead]) -> list[FeedLead]:
-        """Apply the company-size rule to staffing / recruitment firms, after company
-        enrichment has filled the sizes. A lead counts as a staffing firm when the
+        """Apply the company-size rules, after company enrichment has filled the sizes.
+        Any company in the "Small" tier (up to 200 employees) is dropped, flagged or
+        not; an unknown size is kept. Then the staffing-firm rule:
+        a lead counts as a staffing firm when the
         industry / name lists say so, or (unless _DROP_ALL_STAFFING_FIRMS) when the
         extraction LLM's requester_type, the poster's company or the classifier did
-        (lead.staffing_signal). Non-staffing leads pass through untouched.
+        (lead.staffing_signal). Other non-staffing leads pass through untouched.
 
         For a staffing firm:
           • band starts above 500 employees → kept as a normal lead;
           • size unknown → kept with review_reason (flagged, passed_filter=false);
-          • 500 or fewer → flagged when LINKEDIN_FEED_KEEP_ALL is on, else dropped.
+          • 500 or fewer → dropped, even when flagged earlier.
         With _DROP_ALL_STAFFING_FIRMS every staffing firm is flagged (keep-all on) or
-        dropped, whatever its size. A lead already flagged earlier (LLM rejection,
-        unprocessed post) is kept as it is."""
+        dropped, whatever its size. Any other lead already flagged earlier (LLM
+        rejection, unprocessed post) is kept as it is."""
         from types import SimpleNamespace
 
         from app.core.company_size import band_lower_bound
@@ -2590,15 +2685,18 @@ class LinkedInFeedAgent:
 
         kept: list[FeedLead] = []
         for lead in leads:
-            if lead.review_reason:  # already flagged (LINKEDIN_FEED_KEEP_ALL)
-                kept.append(lead)
-                continue
-            why = self._staffing_evidence(lead, is_staffing_company, SimpleNamespace)
-            if not why:
-                kept.append(lead)
-                continue
             size = (lead.company_size or "").strip()
             size_floor = band_lower_bound(size)
+            why = self._staffing_evidence(lead, is_staffing_company, SimpleNamespace)
+            small_staffing = bool(
+                why and size_floor is not None and size_floor < _STAFFING_KEEP_MIN_EMPLOYEES)
+            if band_to_tier(size) == "Small" or small_staffing:
+                logger.info("linkedin_feed_lead_dropped_small_company", company=lead.company,
+                            size=size, staffing_signal=why, url=lead.post_url)
+                continue
+            if lead.review_reason or not why:  # already flagged, or not a staffing firm
+                kept.append(lead)
+                continue
             if size_floor is None:
                 lead.review_reason = (
                     f"Staffing firm ({why}), company size unknown — check before use"
@@ -2614,11 +2712,10 @@ class LinkedInFeedAgent:
                             company=lead.company, size=size, signal=why, url=lead.post_url)
                 kept.append(lead)
                 continue
-            limit = ("staffing firms are dropped at any size" if _DROP_ALL_STAFFING_FIRMS
-                     else f"{_STAFFING_KEEP_MIN_EMPLOYEES - 1} or fewer employees")
+            # Only reached with _DROP_ALL_STAFFING_FIRMS: a large staffing firm.
             if self._keep_all:
-                lead.review_reason = f"Would be dropped: staffing firm ({why}), {size} ({limit})"
-                lead.feed_status = fs.STAFFING_SMALL
+                lead.review_reason = f"Would be dropped: staffing firm ({why}), {size}"
+                lead.feed_status = fs.STAFFING_FIRM_POST
                 logger.info("linkedin_feed_lead_flagged_staffing",
                             company=lead.company, size=size, signal=why, url=lead.post_url)
                 kept.append(lead)

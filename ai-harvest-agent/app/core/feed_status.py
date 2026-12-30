@@ -27,7 +27,7 @@ LLM_STATUSES: tuple[str, ...] = (
 LLM_STATUS_DEFINITIONS: dict[str, str] = {
     HOT_LEAD: "a direct employer (product company, enterprise or GCC) with an urgent or "
               "large IT need: immediate joiners, many roles, bulk hiring, a new team or centre",
-    WARM_LEAD: "a direct employer with a routine IT opening (one role, no urgency)",
+    WARM_LEAD: "a direct employer with a routine IT opening (even one role, no urgency)",
     VENDOR_OPPORTUNITY: "a direct employer inviting staffing vendors to register / empanel, "
                         "or sharing a requirement for vendors to fill",
     STAFFING_FIRM_POST: "a staffing firm or prime vendor passing on its client's requirement "
@@ -43,7 +43,7 @@ LLM_STATUS_DEFINITIONS: dict[str, str] = {
 # ── set by code ───────────────────────────────────────────────────────────────
 NOT_PROCESSED = "not_processed"                  # LLM cap reached / LLM down / error
 EXTRACTION_FAILED = "extraction_failed"          # classified, extraction returned nothing
-STAFFING_SMALL = "staffing_small"                # size rule: 500 or fewer employees
+STAFFING_SMALL = "staffing_small"                # older rows only: small firms are now dropped
 STAFFING_SIZE_UNKNOWN = "staffing_size_unknown"  # size rule: size not found
 
 CODE_STATUSES: tuple[str, ...] = (
@@ -90,7 +90,9 @@ def resolve_llm_status(classification: dict, min_confidence: float) -> str:
     status = _normalize(classification.get("review_status"))
     if status not in LLM_STATUSES:
         status = CATEGORY_TO_STATUS.get(_normalize(classification.get("category")), NEEDS_REVIEW)
-    if status in _DIRECT_EMPLOYER_STATUSES and classification.get("is_staffing_firm"):
+    staffing = (classification.get("is_staffing_firm")
+                or _normalize(classification.get("category")) == STAFFING_FIRM_POST)
+    if status in _DIRECT_EMPLOYER_STATUSES and staffing:
         status = STAFFING_FIRM_POST
     try:
         conf = float(classification.get("confidence", 0.0) or 0.0)

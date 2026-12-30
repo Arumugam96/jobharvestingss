@@ -221,12 +221,14 @@ class Settings(BaseSettings):
     # Keep every IT feed post. Non-IT posts are still dropped (LLM it_relevance=false,
     # or no IT term in the text — those cost no LLM call). Every IT post is classified
     # and extracted by the LLM and stored; one the pipeline would drop (LLM rejection,
-    # vendor ask, staffing firm ≤500 employees, empty extraction, no keywords) is
+    # vendor ask, empty extraction, no keywords) is
     # stored with passed_filter=false ("Flagged" in the UI). Every row carries the
     # LLM's decision in filter_reason, so an admin can check it, then assign or delete
     # the lead. Posts the LLM never judged (call cap, LLM down) are stored with the
     # post text / author / URL only. A staffing firm of unknown size is always kept
-    # flagged. False = drop those posts (reason only in feed_diag.json).
+    # flagged. Never stored, even when on: companies of up to 200 employees, staffing
+    # firms of up to 500, and posts an earlier run already stored.
+    # False = drop those posts (reason only in feed_diag.json).
     linkedin_feed_keep_all:                   bool = True
     # Round-robin auto-assignment of LinkedIn Feed leads to Business Leads. Off = feed
     # leads stay unassigned and admins get "Assign to Business Lead" on feed rows

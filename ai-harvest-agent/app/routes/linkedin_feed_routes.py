@@ -47,6 +47,7 @@ from app.services.harvest_run_service import (
     HarvestRunService,
     db_read,
     db_write,
+    final_save_timeout,
     run_to_result_summary,
     scraped_job_view,
 )
@@ -140,6 +141,20 @@ async def _run_feed_background_impl(
     rejected_urls = await db_read(_rejected_urls) or set()
     agent.skip_post_urls(rejected_urls)
     log.info("linkedin_feed_rejected_posts_loaded", count=len(rejected_urls))
+
+    # Posts earlier runs already stored are skipped too, so none is saved twice.
+    async def _saved_posts(db):
+        await bind_session_all_access(db)
+        return await HarvestRunService(db).saved_feed_posts()
+
+    saved_posts = await db_read(_saved_posts)
+    if saved_posts is None:
+        log.warning("linkedin_feed_saved_posts_unavailable",
+                    hint="posts already stored may be saved again by this run")
+    else:
+        agent.skip_saved_posts(*saved_posts)
+        log.info("linkedin_feed_saved_posts_loaded",
+                 urls=len(saved_posts[0]), texts=len(saved_posts[1]))
     # The run (and its llm_calls) stay with the tenant that started it; each lead is
     # filed under its own market's tenant (_lead_dicts), falling back to this one.
     run_tenant = get_current_tenant_id()
@@ -283,7 +298,8 @@ async def _run_feed_background_impl(
             await bind_session_all_access(db)
             return await HarvestRunService(db).replace_run_jobs(run_pk, final_dicts)
 
-        replaced = await db_write(_replace)
+        # Most leads are first written here (they wait for the company size).
+        replaced = await db_write(_replace, timeout=final_save_timeout(len(final_dicts)))
         if replaced:
             log.info("linkedin_feed_reconcile_saved", run_pk=run_pk, leads=len(final_dicts))
         else:

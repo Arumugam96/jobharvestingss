@@ -17,6 +17,7 @@ export const FEED_MODES = [
 /** Display label of a feed lead's opportunity type (scraped_jobs.job_type). */
 export function feedLeadKind(jobType) {
   if (jobType === "urgent_direct_hiring") return "Urgent IT hiring";
+  if (jobType === "direct_hiring") return "IT hiring";
   if (jobType === "vendor_registration") return "Vendor registration";
   return "Vendor requirement";
 }

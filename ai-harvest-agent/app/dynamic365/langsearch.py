@@ -61,8 +61,7 @@ def valid_url(url: str) -> bool:
 class LangSearch:
     def __init__(self, *, api_key: str | None = None, count: int = 10, min_gap_s: float = 1.0,
                  retries: int = 2, timeout_s: float = 30) -> None:  # fmt: skip
-        key = api_key if api_key is not None else get_settings().langsearch_api_key
-        self.api_key = (key or "").strip().strip('"').strip("'")
+        self.api_key = api_key if api_key is not None else get_settings().langsearch_api_key
         if not self.api_key:
             raise LangSearchError("LANGSEARCH_API_KEY is not set in ai-harvest-agent/.env")
         from app.dynamic365.search import MissingEndpoint, search_url

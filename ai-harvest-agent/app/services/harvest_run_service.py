@@ -874,6 +874,20 @@ class HarvestRunService:
         )
         return {u for (u,) in rows.all() if u}
 
+    async def saved_feed_posts(self, text_days: int = 30) -> tuple[set[str], list[tuple[str, str]]]:
+        """LinkedIn Feed posts already stored, so a feed run doesn't store them again:
+        every post URL (any date), and (poster name, job_description) of the rows from
+        the last ``text_days`` days — for posts without a URL or posted again under a
+        new one. Tenant scoping is the session's (the feed route binds all-access)."""
+        feed = ScrapedJobORM.source == "LinkedIn Feed"
+        urls = (await self._db.execute(select(ScrapedJobORM.job_url).where(feed).distinct())).scalars()
+        cutoff = datetime.now(timezone.utc) - timedelta(days=text_days)
+        posts = await self._db.execute(
+            select(ScrapedJobORM.job_poster_name, ScrapedJobORM.job_description)
+            .where(feed, ScrapedJobORM.created_at >= cutoff)
+        )
+        return {u for u in urls if u}, [(name or "", text or "") for name, text in posts.all()]
+
     async def delete_jobs_for_run(self, run_pk: str) -> None:
         """Delete all scraped-job rows for a run. Used by the end-of-run
         reconcile: incremental persistence writes raw/unclassified rows during
