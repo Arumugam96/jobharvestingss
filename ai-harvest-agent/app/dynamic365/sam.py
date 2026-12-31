@@ -1,4 +1,4 @@
-"""SAM.gov channel ("sam-gov"): open US federal opportunities that mention a starred keyword.
+"""SAM.gov channel ("sam-gov"): open US federal opportunities.
 
 API (URLs in sources.yaml, searches.sam-gov): GET <url>?api_key=...&postedFrom=MM/dd/yyyy&postedTo=...
 (range <= 1 year), limit <= 1000, offset; filters used here: title (a plain substring match on the
@@ -9,13 +9,14 @@ open.gsa.gov/api/get-opportunities-public-api
 Every call counts against the key's daily limit (SAM.gov: as low as 10/day without a role,
 1,000 with one), so a run spends at most `max_calls_per_run` (sources.yaml `sam_gov`):
   1. one title search per starred keyword (canonical spelling), open notices of the last year;
-  2. one pull per NAICS code, open notices posted in the last `posted_days`;
-  3. with the calls left: descriptions of pulled notices whose title looks like ERP / CRM /
-     Microsoft work (`title_hints`, strongest first), checked for the keyword. Notices whose
-     title mentions an unstarred keyword are read first; unstarred keywords add no calls.
-A notice is kept only when its title or description mentions a starred keyword (keywords.py),
-it is one of `notice_types`, and its response deadline is still ahead. Unchecked notices are
-counted in the report, never saved unchecked. HTTP 429 stops SAM.gov for the run with an error.
+  2. one pull per NAICS code, open notices posted in the last `posted_days` (SAM.gov has no
+     full-text search, so these are listed whatever their title says);
+  3. one title search per unstarred keyword (at most unstarred_keywords.max_searches);
+  4. with the calls left: the description of each notice whose title mentions a keyword.
+Every keyword is searched on its own; keywords are never combined in one query.
+Nothing found is filtered out: every notice is saved whatever its type, deadline or wording, and
+the table marks the ones whose text does not mention the keyword. HTTP 429 stops SAM.gov for the
+run with an error and sets `limit_reached` / `retry_at` (from its Retry-After header) for the UI.
 
 The key travels in the query string, so it is redacted from httpx's log lines and from every
 error message this module produces.
@@ -26,7 +27,8 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +39,7 @@ from bs4 import BeautifulSoup
 from app.dynamic365 import keywords as kwm
 from app.dynamic365.config import get_settings
 from app.dynamic365.crawler import Page
+from app.dynamic365.db import merge_keywords
 from app.dynamic365.extractors.base import ExtractContext, ExtractionError, SourceSpec
 from app.dynamic365.models import Tender
 from app.dynamic365.text_utils import detect_d365_products
@@ -73,7 +76,24 @@ class SamError(Exception):
 
 
 class SamLimitReached(SamError):
-    """HTTP 429: the key's daily request limit is used up."""
+    """HTTP 429: the key's daily request limit is used up. `retry_at`: when SAM.gov accepts
+    calls again, None when it does not say."""
+
+    def __init__(self, message: str, retry_at: datetime | None = None) -> None:
+        super().__init__(message)
+        self.retry_at = retry_at
+
+
+def parse_retry_after(value: str | None) -> datetime | None:
+    """A Retry-After header (HTTP date or seconds) as an aware UTC datetime, None if unusable."""
+    value = (value or "").strip()
+    try:
+        if value.isdigit():
+            return datetime.now(timezone.utc) + timedelta(seconds=int(value))
+        at = parsedate_to_datetime(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return at.replace(tzinfo=timezone.utc) if at.tzinfo is None else at.astimezone(timezone.utc)
 
 
 # --------------------------------------------------------------------------- config
@@ -84,8 +104,6 @@ class SamConfig:
     max_calls: int = 10
     posted_days: int = 30
     naics: list[str] = field(default_factory=list)
-    notice_types: list[str] = field(default_factory=list)
-    title_hints: list[str] = field(default_factory=list)
 
 
 def load_config(path: Path | None = None) -> SamConfig:
@@ -95,8 +113,6 @@ def load_config(path: Path | None = None) -> SamConfig:
         max_calls=int(data.get("max_calls_per_run", 10)),
         posted_days=int(data.get("posted_days", 30)),
         naics=[str(n) for n in data.get("naics") or []],
-        notice_types=[str(t) for t in data.get("notice_types") or []],
-        title_hints=[str(h) for h in data.get("title_hints") or []],
     )
 
 
@@ -134,7 +150,10 @@ class SamClient:
         except httpx.HTTPError as e:
             raise SamError(redact(f"SAM.gov request failed: {type(e).__name__}: {e}")) from None
         if r.status_code == 429:
-            raise SamLimitReached("SAM.gov daily request limit reached for this API key (HTTP 429)")
+            raise SamLimitReached(
+                "SAM.gov daily request limit reached for this API key (HTTP 429)",
+                parse_retry_after(r.headers.get("retry-after")),
+            )
         if r.status_code != 200:
             raise SamError(redact(f"SAM.gov HTTP {r.status_code}: {r.text[:200]}"))
         return r
@@ -192,28 +211,25 @@ async def discover(
     *,
     optional: list[str] | None = None,
 ) -> tuple[list[SourceSpec], dict[str, list[str]]]:
-    """Steps 1-3 (see the module docstring). Fills `report.sam` and `report.searches`.
-    `optional` (unstarred keywords) costs no calls: pulled notices whose title mentions one get
-    their description read before the `title_hints` ones. A notice is still kept only when it
-    mentions a starred keyword."""
+    """Steps 1-4 (see the module docstring). Fills `report.sam` and `report.searches`.
+    Returns every notice found and, per URL, the starred keywords it was found for (a NAICS pull
+    is made for all of them). A notice an `optional` (unstarred) keyword's title search returned
+    carries it in `hint["found_optional"]`."""
     cfg = load_config()
     today = date.today()
     sam: dict[str, Any] = {
         "calls": 0, "budget": cfg.max_calls, "title_searches": 0, "naics_pulls": 0, "descriptions_read": 0,
-        "notices_seen": 0, "kept": 0, "not_checked": 0, "dropped": {}, "errors": [],
+        "notices_seen": 0, "kept": 0, "mention": 0, "not_returned": 0, "errors": [],
+        "limit_reached": False, "retry_at": None,
     }  # fmt: skip
     report.sam = sam
-    drops: dict[str, int] = {}
-
-    def drop(reason: str, n: int = 1) -> None:
-        drops[reason] = drops.get(reason, 0) + n
 
     def fail(msg: str) -> None:
         sam["errors"].append(msg)
         report.failures.append({"url": "SAM.gov", "type": "sam-gov", "error": msg})
 
     try:
-        from app.dynamic365.search import MissingEndpoint, endpoint
+        from app.dynamic365.search import MissingEndpoint, endpoint, load_unstarred_config
 
         notice_page = endpoint(CHANNEL, "notice_page")  # the link saved on each lead
         client = client or SamClient(budget=cfg.max_calls)
@@ -223,6 +239,15 @@ async def discover(
 
     notices: dict[str, dict[str, Any]] = {}  # noticeId -> record
     texts: dict[str, str] = {}  # noticeId -> description text, when read
+    by_starred: dict[str, list[str]] = {}  # noticeId -> starred keywords it was found for
+    by_optional: dict[str, list[str]] = {}  # noticeId -> unstarred keywords it was found for
+
+    def add(recs: list[dict[str, Any]], total: int, kws: list[str], found: dict[str, list[str]]) -> None:
+        sam["not_returned"] += max(total - len(recs), 0)  # more matches than one call returns
+        for r in recs:
+            if nid := r.get("noticeId"):
+                notices.setdefault(nid, r)
+                found[nid] = merge_keywords(found.get(nid), kws)
     stopped = False
 
     async def call(label: str, coro_fn, entry: dict[str, Any]):
@@ -232,6 +257,8 @@ async def discover(
             return await coro_fn()
         except SamLimitReached as e:
             stopped = True
+            sam["limit_reached"] = True
+            sam["retry_at"] = e.retry_at.isoformat() if e.retry_at else None
             entry["error"] = str(e)
             fail(str(e))
         except SamError as e:
@@ -241,17 +268,20 @@ async def discover(
             sam["calls"] = client.calls
         return None
 
-    # 1. title search per starred keyword (canonical spelling; aliases searched together once)
     seen_titles: set[str] = set()
-    for kw in keywords:
+
+    async def title_search(kw: str, *, starred: bool) -> None:
+        """One keyword's title search (canonical spelling; aliases are searched once)."""
         term = kwm.canonical(kw)
         if term.lower() in seen_titles or stopped or not client.left:
-            continue
+            return
         seen_titles.add(term.lower())
         entry: dict[str, Any] = {"channel": "sam-gov", "keyword": kw, "query": f"title contains “{term}”"}
+        if not starred:
+            entry["optional"] = kw
         res = await call(
             f"SAM.gov: notices titled “{term}”",
-            lambda term=term: client.search(
+            lambda: client.search(
                 title=term, postedFrom=_sam_date(today - timedelta(days=364)), postedTo=_sam_date(today),
                 rdlfrom=_sam_date(today), limit=100,
             ),
@@ -261,11 +291,12 @@ async def discover(
         if res is not None:
             recs, total = res
             entry["found"] = len(recs)
-            if total > len(recs):
-                drop("more title matches than one call returns", total - len(recs))
-            for r in recs:
-                notices.setdefault(r.get("noticeId") or "", r)
+            add(recs, total, [kw], by_starred if starred else by_optional)
         report.searches.append(entry)
+
+    # 1. each starred keyword
+    for kw in keywords:
+        await title_search(kw, starred=True)
 
     # 2. NAICS pulls (recent open IT notices)
     for code in cfg.naics:
@@ -284,74 +315,44 @@ async def discover(
         if res is not None:
             recs, total = res
             entry["found"] = len(recs)
-            if total > len(recs):
-                drop("more NAICS notices than one call returns", total - len(recs))
-            for r in recs:
-                notices.setdefault(r.get("noticeId") or "", r)
+            add(recs, total, keywords, by_starred)
         report.searches.append(entry)
-    notices.pop("", None)
+
+    # 3. each unstarred keyword
+    for kw in kwm.optional_terms(keywords, optional or [])[: load_unstarred_config().max_searches]:
+        await title_search(kw, starred=False)
     sam["notices_seen"] = len(notices)
 
-    # 3. which notices mention a keyword: title first, then descriptions for the likely ones
-    allowed = {t.lower() for t in cfg.notice_types}
-    keep: dict[str, list[str]] = {}
-    to_read: list[tuple[int, str]] = []
+    # 4. descriptions, for the notices whose title mentions a keyword
+    wanted = [*keywords, *(optional or [])]
     for nid, r in notices.items():
-        if allowed and (r.get("type") or r.get("baseType") or "").lower() not in allowed:
-            drop("not an open solicitation type (award, special notice ...)")
-            continue
-        deadline = parse_sam_date(r.get("responseDeadLine"))
-        if deadline is None:
-            drop("no response deadline")
-            continue
-        if deadline < today:
-            drop("response deadline passed")
-            continue
-        mentioned = kwm.matched_keywords(keywords, r.get("title") or "")
-        if mentioned:
-            keep[nid] = mentioned
-            continue
-        # an unstarred keyword in the title outranks every generic title hint
-        rank = -1 if kwm.matched_keywords(optional or [], r.get("title") or "") else _hint_rank(
-            r.get("title") or "", cfg.title_hints
-        )
-        if rank is None:
-            drop("title not about ERP / CRM / Microsoft work")
-        else:
-            to_read.append((rank, nid))
-
-    for _, nid in sorted(to_read):
         if stopped or not client.left:
-            sam["not_checked"] += 1
+            break
+        if not kwm.matched_keywords(wanted, r.get("title") or ""):
             continue
         entry = {"channel": "sam-gov", "keyword": None, "query": f"description of {nid}"}
         text = await call(f"SAM.gov: reading notice {nid}", lambda nid=nid: client.description(nid), entry)
-        if text is None:
-            sam["not_checked"] += 1
-            continue
-        sam["descriptions_read"] += 1
-        texts[nid] = text
-        mentioned = kwm.matched_keywords(keywords, f"{notices[nid].get('title', '')}\n{text}")
-        if mentioned:
-            keep[nid] = mentioned
-        else:
-            drop("description does not mention the keyword")
-    if sam["not_checked"]:
-        drop("description not read (call budget used up or the call failed)", sam["not_checked"])
+        if text is not None:
+            sam["descriptions_read"] += 1
+            texts[nid] = text
 
     specs: list[SourceSpec] = []
     found_by: dict[str, list[str]] = {}
-    for nid, mentioned in keep.items():
+    for nid, r in notices.items():
         url = notice_page.format(id=nid)
+        mentioned = kwm.matched_keywords(wanted, f"{r.get('title') or ''}\n{texts.get(nid) or ''}")
+        sam["mention"] += bool(mentioned)
+        hint = {"record": r, "description": texts.get(nid), "keywords": mentioned}
+        if nid in by_optional:
+            hint["found_optional"] = by_optional[nid]
         specs.append(SourceSpec(
             url=url, type=SOURCE_TYPE, campaign="tenders", country="US",
-            label=f"SAM.gov · {(notices[nid].get('title') or nid)[:80]}", search_keyword=mentioned[0],
-            hint={"record": notices[nid], "description": texts.get(nid), "keywords": mentioned},
+            label=f"SAM.gov · {(r.get('title') or nid)[:80]}",
+            search_keyword=(mentioned or by_starred.get(nid) or by_optional.get(nid) or [None])[0], hint=hint,
         ))  # fmt: skip
-        found_by[url] = mentioned
+        found_by[url] = by_starred.get(nid, [])
     sam["kept"] = len(specs)
     sam["calls"] = client.calls
-    sam["dropped"] = drops
     return specs, found_by
 
 

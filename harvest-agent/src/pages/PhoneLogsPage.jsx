@@ -320,7 +320,7 @@ function ContactsPanel({ params, latest, reloadKey, exportRef, onLogged }) {
                     <tr key={`${row.key}-history`}>
                       <td className="ha-td" />
                       <td className="ha-td" colSpan={6} style={{ background: "#FAFBFD" }}>
-                        <ContactTimeline phone={row.phone} showRemarks />
+                        <ContactTimeline phone={row.phone} lookupJobId={l.job_id} showRemarks />
                       </td>
                     </tr>
                   ),

@@ -56,10 +56,10 @@ def _signal_out(s: Signal, today: date | None = None) -> dict[str, Any]:
 
 
 class RunRequest(BaseModel):
-    keywords: list[str] = Field(default_factory=list, max_length=25, description="Starred: a lead must mention one")
+    keywords: list[str] = Field(default_factory=list, max_length=25, description="Starred: searched first")
     optional_keywords: list[str] = Field(
         default_factory=list, max_length=25,
-        description="Unstarred: also searched, paired with a starred keyword; never required. "
+        description="Unstarred: also searched, each on its own, after the starred ones. "
                     "At most 25 keywords in all.",
     )
     sources: list[str] = Field(..., min_length=1, description="Channel ids from GET /connections")
@@ -112,7 +112,7 @@ async def list_requests(
     also: list[str] = Query(
         default_factory=list,
         max_length=25,
-        description="Unstarred keywords: never filter rows, only tag each with the ones it mentions",
+        description="Unstarred keywords: tag rows that mention them; with `keywords`, rows their searches found are listed too",
     ),
 ) -> list[dict[str, Any]]:
     try:
@@ -129,7 +129,7 @@ async def health() -> dict[str, Any]:
     return {"status": "ok", "llm_enabled": get_settings().llm_enabled}
 
 
-@router.get("/web-domains", summary="What web search learned: seller domains it skips, sites that gave leads")
+@router.get("/web-domains", summary="Sites that gave web-search leads")
 async def web_domains() -> list[dict[str, Any]]:
     return await web.list_domains()
 

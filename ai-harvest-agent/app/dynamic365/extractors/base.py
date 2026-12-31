@@ -23,11 +23,6 @@ class ExtractionError(Exception):
     pass
 
 
-class LeadDropped(ExtractionError):
-    """The page was read but is not a lead we keep (expired, undated, too old, does not mention
-    the keyword...). Reported as dropped with its reason, never as a failure."""
-
-
 @dataclass
 class SourceSpec:
     url: str
@@ -37,7 +32,7 @@ class SourceSpec:
     label: str | None = None
     notes: str | None = None
     # Set when the page came from a keyword search (search.py), not from sources.yaml.
-    # Listing extractors (Economic Times) use it to keep only results about the keyword.
+    # Listing extractors (Economic Times) use it to say what found their rows.
     search_keyword: str | None = None
     # What the search already knows about the page (web search: lead type, the starred
     # keywords to check, the LLM's quoted evidence). Never stored as a lead's data.

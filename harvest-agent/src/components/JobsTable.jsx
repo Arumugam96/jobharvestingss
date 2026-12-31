@@ -13,6 +13,7 @@ import PhoneVerifyModal, {
 import AssignJobModal, { AssignJobStyles, AssignCell, AssignToLeadModal, useCurrentUserEmail, isAssignedToOther } from "./AssignJob";
 import { getOutreachStatus, getPhoneVerifications, logPhoneCall, getPhoneCallLog, getLatestJobComments, unassignJob, deletePhoneCallLog, rejectFeedLead, restoreFeedLead } from "../api";
 import JobCommentModal, { JobCommentStyles, WorkspaceCommentCell, pickWorkspaceComment } from "./JobComments";
+import { isMaskedPhone, maskPhone, whatsAppHref } from "../lib/phoneMask";
 import { ContactedBadge, hasEarlierCalls, callLabel, callTone, shortDate } from "./ContactHistory";import { C } from "../theme";
 import { isPlainLeftClick } from "../lib/openLink";
 import { useTenant } from "../TenantContext";
@@ -293,13 +294,13 @@ export default function JobsTable({
   // Earlier calls to a number on ANY job (every caller's), by number — the POC
   // "Contacted" badge: { calls, jobs, latest } from /phone-verifications/latest `contacts`.
   const [phoneContacts, setPhoneContacts] = useState({});
-  const [phoneModal, setPhoneModal] = useState(null); // { job, phone, phoneSource, pocName, pocKind, email }
+  const [phoneModal, setPhoneModal] = useState(null); // { job, phone (as shown), rowPhone (as fetched), phoneSource, pocName, pocKind, email }
   // Logs a call for the modal's job + number. Rejects on failure so the modal
   // can show the error and stay open.
   const savePhoneResult = useCallback(async (modal, call) => {
     const view = await logPhoneCall(modal.job.id, { ...call, phone_source: modal.phoneSource, contact_name: modal.pocName });
     setPhoneVerify((prev) => ({ ...prev, [modal.job.id]: callFromView(view) }));
-    if (view?.flags) setPhoneFlags((prev) => ({ ...prev, [modal.phone]: view.flags }));
+    if (view?.flags) setPhoneFlags((prev) => ({ ...prev, [modal.rowPhone]: view.flags }));
     // Logging a call on an unassigned job self-assigns it to the caller server-side —
     // show that chip now (use the server's assigned_to when it sends one).
     const me = view?.assigned_to || (view?.called_by?.email
@@ -312,7 +313,7 @@ export default function JobsTable({
     }
     // The server also claimed the contact's unassigned sibling jobs (same number +
     // company) — show those chips on the visible rows too, until the next fetch.
-    const sibKey = phoneKey(modal.phone);
+    const sibKey = phoneKey(modal.rowPhone);
     const sibCo = (modal.job.company || "").trim().toLowerCase();
     if (me && view?.claimed_siblings > 0 && sibKey && sibCo && sibCo !== "—") {
       const key = sibKey;
@@ -765,7 +766,18 @@ export default function JobsTable({
                 if (workspace && hiddenInWorkspace(j)) return null;
                 // One normalized contact view per row — the cells below read the
                 // same values the filters, run stats and CSV export count.
-                const c = jobContact(j);
+                const rowContact = jobContact(j);
+                const flags = phoneFlags[rowContact.phone];
+                const contactSummary = phoneContacts[rowContact.phone];
+                // Do-not-call / invalid numbers are hidden from everyone but admins. The
+                // server already masks them; this covers a number flagged since the fetch.
+                const phoneHidden = !isAdmin && (isMaskedPhone(rowContact.phone) || phoneBlocked(flags));
+                const c = phoneHidden ? {
+                  ...rowContact,
+                  phone: maskPhone(rowContact.phone),
+                  phoneParts: rowContact.phoneParts.map((p) =>
+                    (p.val === rowContact.phone ? { ...p, val: maskPhone(p.val) } : p)),
+                } : rowContact;
                 // Assigned to someone else: the row stays visible but locked — no
                 // detail, phone verification or outreach (the backend enforces it too).
                 // Admins are exempt: they can open and work on any assigned job.
@@ -773,7 +785,7 @@ export default function JobsTable({
                 const locked = !isAdmin && isAssignedToOther(assignedTo, myEmail);
                 const lockedMsg = locked ? `Assigned to ${assignedTo.name}` : "";
                 // Shared by both layouts below.
-                const openPhoneModal = () => setPhoneModal({ job: j, phone: c.phone, phoneSource: c.phoneParts[0]?.variant || "", pocName: c.pocName, pocKind: c.pocKind, email: c.email });
+                const openPhoneModal = () => setPhoneModal({ job: j, phone: c.phone, rowPhone: rowContact.phone, phoneSource: c.phoneParts[0]?.variant || "", pocName: c.pocName, pocKind: c.pocKind, email: c.email });
                 const openDetail = () => onView({ mode: "view", job: { ...mapJobToDetail(j), assignedTo } });
                 const ellip = workspace ? { display: "block", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", minWidth: 0 } : null;
                 const titleEl = locked ? (
@@ -795,9 +807,9 @@ export default function JobsTable({
                     {j.title}
                   </a>
                 );
-                const contacted = c.phone && hasEarlierCalls(phoneContacts[c.phone], j.id);
+                const contacted = c.phone && hasEarlierCalls(contactSummary, j.id);
                 const contactBadges = (<>
-                  {contacted && <span style={{ flex: "none" }}><ContactedBadge summary={phoneContacts[c.phone]} /></span>}
+                  {contacted && <span style={{ flex: "none" }}><ContactedBadge summary={contactSummary} /></span>}
                   {/* "Not called yet" grouped by contact: the rest of this contact's jobs. */}
                   {j.siblingCount > 0 && (
                     <span className="pvm-hbadge info" style={{ flex: "none", whiteSpace: "nowrap", cursor: "default" }}
@@ -812,7 +824,7 @@ export default function JobsTable({
                   <PhoneVerifyBadge result={callForPhone(phoneVerify[j.id], c.phone)} onEdit={openPhoneModal} />
                 );
                 const flagTag = (
-                  <PhoneFlagTag flags={phoneFlags[c.phone]} phone={c.phone} onRemoved={isAdmin ? refreshPhoneVerifications : undefined} />
+                  <PhoneFlagTag flags={flags} phone={c.phone} onRemoved={isAdmin ? refreshPhoneVerifications : undefined} />
                 );
                 const releaseErrorEl = releaseError && releaseError.jobId === j.id && (
                   <small style={{ display: "block", marginTop: 3, color: "#B91C1C", fontSize: 11, whiteSpace: "normal" }}>{releaseError.text}</small>
@@ -848,7 +860,7 @@ export default function JobsTable({
                       {releaseErrorEl}
                     </td>
                     <td className="ha-td" style={{ color: C.text }}>
-                      <div className="ha-ws-line">
+                      <div className="ha-ws-line" style={{ flexWrap: "wrap", rowGap: 3 }}>
                         <PocCell name={c.pocName} kind={c.pocKind} inline />
                         {contactBadges}
                       </div>
@@ -964,12 +976,12 @@ export default function JobsTable({
                         {/* WhatsApp is a plain wa.me link to whatever number the
                             Mobile cell shows (incl. a Company-tagged one), matching
                             the run view's phone/WhatsApp count. */}
-                        {phoneBlocked(phoneFlags[c.phone]) ? (
+                        {phoneHidden || phoneBlocked(flags) ? (
                           <ContactActionBtn glyph={WhatsAppIcon} title="WhatsApp"
-                            disabledTitle={phoneFlags[c.phone].dnc ? "Do not contact — asked on a logged call" : "Number marked invalid on a logged call"} />
+                            disabledTitle={flags?.dnc ? "Do not contact — asked on a logged call" : flags?.invalid ? "Number marked invalid on a logged call" : "Number hidden — do-not-call or invalid"} />
                         ) : (
                           <ContactActionBtn glyph={WhatsAppIcon} title="WhatsApp" available={!!c.phone}
-                            href={c.phone ? "https://wa.me/" + c.phone.replace(/[^0-9]/g, "") : null}
+                            href={whatsAppHref(c.phone)}
                             onClick={() => showNoData(j.id, "WhatsApp")} />
                         )}
                         {(() => {

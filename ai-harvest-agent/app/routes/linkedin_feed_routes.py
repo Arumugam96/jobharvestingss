@@ -32,14 +32,16 @@ from typing import Any
 from uuid import uuid4
 
 import structlog
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import JSONResponse
 
 from app.agents.linkedin_feed_agent import MODES, FeedAuthError, LinkedInFeedAgent
 from app.config import get_settings
+from app.core.dependencies import get_current_user
 from app.core.exceptions import DailyJobLimitExceededError, JobAlreadyRunningError, LLMUnavailableError
 from app.core.proactor import needs_proactor, run_in_proactor
 from app.core.tenant_context import bind_session_all_access, get_current_tenant_id
+from app.models.auth import AuthenticatedUser
 from app.services import run_guard
 from app.services.config_service import ConfigService
 from app.services.feed_tenant_classifier import classify_feed_lead_tenant
@@ -52,6 +54,7 @@ from app.services.harvest_run_service import (
     scraped_job_view,
 )
 from app.services.job_tracker import JobTracker
+from app.services.phone_mask_service import mask_blocked_phones
 
 logger = structlog.get_logger(__name__)
 
@@ -508,7 +511,10 @@ async def list_linkedin_feed_results() -> Any:
 
 
 @router.get("/linkedin-feed-results/{run_id}", status_code=status.HTTP_200_OK)
-async def get_linkedin_feed_result(run_id: str) -> Any:
+async def get_linkedin_feed_result(
+    run_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> Any:
     """Return one run's extracted vendor leads (from scraped_jobs)."""
     run = await db_read(lambda db: HarvestRunService(db).get_by_run_id(run_id, source=_SOURCE))
     if run is None:
@@ -525,6 +531,7 @@ async def get_linkedin_feed_result(run_id: str) -> Any:
         "custom_queries": bool((run.filters_snapshot or {}).get("custom_queries")),
         "queries":     list((run.filters_snapshot or {}).get("search_queries") or []),
         "total_found": run.combined_count,
-        "jobs":        [scraped_job_view(j) for j in run.jobs],
+        "jobs":        await mask_blocked_phones(
+            [scraped_job_view(j) for j in run.jobs], current_user),
         "token_usage": run.token_usage or {},
     }

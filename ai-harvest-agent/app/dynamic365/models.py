@@ -66,8 +66,8 @@ class Tender(SQLModel, table=True):
     # Keywords whose site search found this row (accumulated by db.upsert across runs);
     # empty for rows that only came from the configured sources.yaml pages.
     search_keywords: list[str] = Field(default_factory=list, sa_column=Column(JSON))
-    # Unstarred keywords whose (paired) search found this row, accumulated like search_keywords.
-    # Never decides what is saved; it makes the keyword's table tag "strong" when the row's text
+    # Unstarred keywords whose search found this row, accumulated like search_keywords.
+    # It makes the keyword's table tag "strong" when the row's text
     # also mentions it (pipeline.optional_strength).
     optional_keywords: list[str] = Field(default_factory=list, sa_column=Column(JSON))
     raw: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
@@ -109,10 +109,8 @@ class Signal(SQLModel, table=True):
 
 
 class WebDomain(SQLModel, table=True):
-    """What web search has learned about a domain (web.py). `seller` domains (pages sorted as
-    vendor/partner marketing at least twice, never a lead) are skipped before any LLM call in
-    later runs; `lead_source` domains produced at least one saved lead (e.g. a tender site web
-    search uncovered). A lead always wins: a domain with a lead is never a seller."""
+    """A domain that gave web-search leads (web.learn_domains). `vendor_hits` and the "seller"
+    status are from an earlier version and no longer used."""
 
     __tablename__ = "d365_web_domains"
 

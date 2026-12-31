@@ -66,6 +66,14 @@ from app.services import phone_verification_service as pvs
 from app.services.harvest_run_service import HarvestRunService
 from app.services.job_assignment_service import ensure_job_access
 from app.services.outreach_log_service import _parse_day
+from app.services.phone_mask_service import (
+    hides_blocked_phones,
+    is_masked,
+    job_numbers,
+    mask_blocked_phones,
+    mask_phone_number,
+    resolve_masked_phone,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -198,7 +206,7 @@ async def log_phone_call(
     job = await _load_job_guarded(db, job_id, current_user)
     row = await pvs.log_call(
         db, job, current_user,
-        phone=body.phone, phone_source=body.phone_source, contact_name=body.contact_name,
+        phone=await resolve_masked_phone(db, job_id, body.phone), phone_source=body.phone_source, contact_name=body.contact_name,
         status=body.status, remarks=body.remarks, follow_up=body.follow_up,
         outcome=body.outcome, details=body.details,
         proof=[p.model_dump() for p in body.proof], reminder_at=body.reminder_at,
@@ -209,9 +217,10 @@ async def log_phone_call(
                 follow_up_due=bool(row.follow_up_due_at))
     counts = await pvs.count_calls(db, [job_id])
     flags = await pvs.flags_for_phones(db, [row.phone])
-    return {**pvs.call_view(row), "attempts": counts.get(job_id, 1),
+    view = {**pvs.call_view(row), "attempts": counts.get(job_id, 1),
             "flags": flags.get(row.phone, pvs.flag_view(None)),
             "claimed_siblings": getattr(row, "claimed_siblings", 0)}
+    return await mask_blocked_phones(view, current_user, db)
 
 
 @router.delete(
@@ -233,6 +242,8 @@ async def clear_phone_call(
     per the assignment lock.
     """
     await _load_job_guarded(db, job_id, current_user)
+    if is_masked(phone):
+        phone = await resolve_masked_phone(db, job_id, phone)
     cleared = await pvs.clear_calls(db, job_id, phone)
     logger.info("phone_call_cleared", job_id=job_id, user=current_user.email, cleared=cleared)
     return {"job_id": job_id, "cleared": cleared}
@@ -250,7 +261,8 @@ async def phone_call_history(
 ) -> dict:
     """Every non-cleared call on the job, newest first; 403/404 per the assignment lock."""
     await _load_job_guarded(db, job_id, current_user)
-    return {"job_id": job_id, "items": await pvs.history(db, job_id)}
+    return await mask_blocked_phones(
+        {"job_id": job_id, "items": await pvs.history(db, job_id)}, current_user, db)
 
 
 @router.get(
@@ -271,7 +283,8 @@ async def phone_contact_siblings(
     [{id, job_title, company, assigned_to: {email, name}|null, called}]}` (at most 50 items,
     newest first); 403/404 per the assignment lock."""
     job = await _load_job_guarded(db, job_id, current_user)
-    return await pvs.contact_siblings(db, job, phone if isinstance(phone, str) else "")
+    phone = await resolve_masked_phone(db, job_id, phone) if isinstance(phone, str) else ""
+    return await pvs.contact_siblings(db, job, phone)
 
 
 @router.get("/phone-verifications/latest", summary="Latest call per job (batch, for table badges)")
@@ -294,6 +307,10 @@ async def latest_phone_verifications(
     A visible job with no call of its own gets its contact's newest inheritable call instead
     (pvs.inherited_for_jobs): the call view plus `inherited: true`, `source_job_id` and
     `source_job_title`.
+
+    Non-admins get blocked numbers (do-not-call / invalid) masked. A masked number in
+    `phones` is looked up on the `job_ids` jobs, and `flags` / `contacts` stay keyed by
+    each number exactly as it was sent.
     """
     ids = [j.strip() for j in job_ids.split(",") if j.strip()]
     ids = list(dict.fromkeys(ids))[:LATEST_MAX_IDS]
@@ -316,28 +333,60 @@ async def latest_phone_verifications(
         visible = [j for j in ids if j not in locked]
     items = await pvs.latest_for_jobs(db, visible)
     items.update(await pvs.inherited_for_jobs(db, [j for j in visible if j not in items]))
-    numbers = list(dict.fromkeys(extra_phones + [v["phone"] for v in items.values()]))
+    real = {}
+    if any(is_masked(p) for p in extra_phones):
+        real = {mask_phone_number(n): n for n in await job_numbers(db, ids)}
+    asked = {p: real.get(p, p) for p in extra_phones}
+    called = [v["phone"] for v in items.values()]
+    numbers = list(dict.fromkeys([*asked.values(), *called]))
     flags = await pvs.flags_for_phones(db, numbers)
     contacts = await pvs.contact_summaries(db, numbers)
-    return {"items": items, "flags": flags, "contacts": contacts}
+
+    def shown(number: str) -> str:
+        """The key a called number is returned under: masked when hidden from the viewer."""
+        flag = flags.get(number) or {}
+        hidden = hides_blocked_phones(current_user) and (flag.get("dnc") or flag.get("invalid"))
+        return mask_phone_number(number) if hidden else number
+
+    keyed = {**{shown(n): n for n in called}, **asked}
+    return await mask_blocked_phones({
+        "items": items,
+        "flags": {k: flags[n] for k, n in keyed.items() if n in flags},
+        "contacts": {k: contacts[n] for k, n in keyed.items() if n in contacts},
+    }, current_user, db)
 
 
 @router.get("/phone-verifications/contact-history",
             summary="Every call to one number, across jobs (team-wide)")
 async def contact_call_history(
     phone: str = Query(..., min_length=1, max_length=pvs.PHONE_MAX_LEN),
+    job_id: str = Query(default="", max_length=36,
+                        description="A job carrying the number; needed when `phone` is masked."),
     current_user: AuthenticatedUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> dict:
     """Every non-cleared call on this number (matched on its trailing 10 digits) on any job
     in the tenant, newest first, by any caller — so a business lead sees a teammate's
-    outcome before calling the same recruiter again. Informational only; nothing blocks.
+    outcome before calling the same recruiter again. A masked `phone` (hidden from
+    non-admins: do-not-call / invalid) is resolved through `job_id`.
 
     Returns `{"phone", "key", "calls", "jobs", "items": [...]}`; each item is
     `{id, status, outcome, reason, revisit, called_by, called_at, job_id, job_title, company,
     contact_name, phone, details, remarks, proof, can_edit}`. Proof images (`src`) are blank
     unless the viewer owns that log or is an admin (pvs.can_edit_log)."""
-    return await pvs.contact_history(db, phone, current_user)
+    number = phone
+    if is_masked(phone):
+        number = await resolve_masked_phone(db, job_id if isinstance(job_id, str) else "", phone)
+    history = await pvs.contact_history(db, number, current_user)
+    return _hide_masked_key(await mask_blocked_phones(history, current_user, db))
+
+
+def _hide_masked_key(row: dict) -> dict:
+    """``row`` without the digits in its phone `key` when its `phone` was masked."""
+    if not is_masked(row.get("phone")):
+        return row
+    latest = row.get("latest") or {}
+    return {**row, "key": f"{row['phone']}-{latest.get('id', '')}"}
 
 
 def logs_owner_scope(user: AuthenticatedUser, assignee: str) -> tuple[str | None, str | None]:
@@ -391,10 +440,11 @@ async def phone_call_logs(
     """
     owner_id, own_email = logs_owner_scope(current_user, assignee)
     since, until = date_window(days, date_from, date_to, tz_offset_min)
-    return await pvs.list_logs(db, status=status_filter, assignment=assignment, source=source,
+    logs = await pvs.list_logs(db, status=status_filter, assignment=assignment, source=source,
                                reminder=reminder, q=q, since=since, until=until, page=page,
                                page_size=page_size, owner_id=owner_id, own_email=own_email,
                                viewer=current_user)
+    return await mask_blocked_phones(logs, current_user, db)
 
 
 @router.get("/phone-verifications/logs/contacts",
@@ -434,13 +484,15 @@ async def phone_log_contacts(
     GET /phone-verifications/contact-history."""
     owner_id, own_email = logs_owner_scope(current_user, assignee)
     since, until = date_window(days, date_from, date_to, tz_offset_min)
-    return await pvs.list_contacts(
+    out = await pvs.list_contacts(
         db, status=status_filter, assignment=assignment, source=source, reminder=reminder,
         q=q, since=since,
         until=until,
         outcome=(outcome or "").strip().lower(), revisit_due=revisit_due, page=page,
         page_size=page_size, owner_id=owner_id, own_email=own_email,
     )
+    out = await mask_blocked_phones(out, current_user, db)
+    return {**out, "items": [_hide_masked_key(row) for row in out["items"]]}
 
 
 @router.patch(
@@ -469,7 +521,7 @@ async def update_phone_call_log(
     )
     logger.info("phone_call_log_updated", log_id=log_id, user=current_user.email,
                 status=item["status"], outcome=item["outcome"])
-    return item
+    return await mask_blocked_phones(item, current_user, db)
 
 
 @router.delete(
@@ -592,7 +644,7 @@ async def phone_call_log_detail(
     if not current_user.is_admin and not item.get("can_edit"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
                             detail="You can only view your own phone logs.")
-    return item
+    return await mask_blocked_phones(item, current_user, db)
 
 
 class XlsxExportRequest(BaseModel):
@@ -663,7 +715,7 @@ async def due_call_followups(
     Returns `{"due": <total count>, "items": [...]}` with at most `limit` items.
     """
     due, items = await pvs.due_followups(db, current_user, limit)
-    return {"due": due, "items": items}
+    return await mask_blocked_phones({"due": due, "items": items}, current_user, db)
 
 
 @router.post(

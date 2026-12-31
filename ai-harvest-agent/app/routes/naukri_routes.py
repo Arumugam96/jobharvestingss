@@ -21,10 +21,11 @@ from fastapi.responses import JSONResponse
 
 from app.agents.naukri_agent import NaukriAgent, NaukriScrapedJob
 from app.agents.naukri_recruiter_agent import NaukriRecruiterSessionError
-from app.core.dependencies import require_admin
+from app.core.dependencies import get_current_user, require_admin
 from app.core.proactor import needs_proactor, run_in_proactor
 from app.services import run_guard
 
+from app.models.auth import AuthenticatedUser
 from app.models.harvest_run import HarvestRunORM, ScrapedJobORM
 from app.models.response_models import NaukriJob, NaukriRunResponse
 from app.services.config_service import ConfigService
@@ -37,6 +38,7 @@ from app.services.harvest_run_service import (
     resolve_read,
     run_to_result_summary,
 )
+from app.services.phone_mask_service import mask_blocked_phones
 from app.services.naukri_storage_service import NaukriStorageService
 
 logger = structlog.get_logger(__name__)
@@ -468,7 +470,10 @@ async def list_naukri_results() -> Any:
 # ══════════════════════════════════════════════════════════════════════════════
 
 @router.get("/naukri-results/{run_id}", status_code=status.HTTP_200_OK)
-async def get_naukri_result(run_id: str) -> Any:
+async def get_naukri_result(
+    run_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> Any:
     """Return the full JSON payload for a single saved Naukri run."""
     mode = data_source_mode()
     run, source = await resolve_read(
@@ -482,7 +487,7 @@ async def get_naukri_result(run_id: str) -> Any:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"No Naukri result found for run_id '{run_id}'",
             )
-        return _run_to_naukri_payload(run)
+        return await mask_blocked_phones(_run_to_naukri_payload(run), current_user)
 
     data = run
     if data is None:
@@ -490,4 +495,4 @@ async def get_naukri_result(run_id: str) -> Any:
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"No Naukri result found for run_id '{run_id}'",
         )
-    return data
+    return await mask_blocked_phones(data, current_user)

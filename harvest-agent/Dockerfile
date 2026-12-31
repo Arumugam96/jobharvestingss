@@ -1,7 +1,10 @@
 FROM node:20-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci
+# Cache mount survives failed builds, so a retry on a flaky network resumes
+# instead of re-downloading every package.
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --prefer-offline || npm ci --prefer-offline || npm ci --prefer-offline
 COPY public ./public
 COPY src ./src
 # Same-origin deployment behind nginx — API calls use relative paths.

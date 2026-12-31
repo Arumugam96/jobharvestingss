@@ -55,6 +55,7 @@ from app.services.harvest_run_service import (
     scraped_job_view,
 )
 from app.services.job_assignment_service import ensure_job_access
+from app.services.phone_mask_service import mask_blocked_phones
 from app.services.report_service import (
     build_excel_report_bytes,
     build_json_report_bytes,
@@ -516,7 +517,7 @@ async def list_jobs(
             "review":        _q(review) or None,
         },
         "sort": {"by": sort_by, "order": sort_order},
-        "jobs": page_items,
+        "jobs": await mask_blocked_phones(page_items, current_user),
     }
 
 
@@ -713,7 +714,7 @@ async def get_job(
         )
     # A job someone else has assigned to themselves is locked to them (admins pass).
     ensure_job_access(job.get("assigned_to"), current_user)
-    return job
+    return await mask_blocked_phones(job, current_user)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1056,6 +1057,7 @@ async def list_lead_intelligence(
     keyword:   str = Query("",                  description="Search recruiter name, company, designation"),
     company:   str = Query("",                  description="Filter by company name"),
     source:    str = Query("",                  description="Filter by source"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict:
     """
     Paginated recruiter intelligence records.
@@ -1118,7 +1120,7 @@ async def list_lead_intelligence(
             "company": company or None,
             "source":  source  or None,
         },
-        "records": page_items,
+        "records": await mask_blocked_phones(page_items, current_user),
     }
 
 
@@ -1133,7 +1135,10 @@ async def list_lead_intelligence(
     description = "Returns the full recruiter intelligence profile by its stable id.",
     responses   = {404: {"description": "Lead not found"}},
 )
-async def get_lead(lead_id: str) -> dict:
+async def get_lead(
+    lead_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> dict:
     """
     Returns one recruiter profile by `id` (hash of linkedin_profile_url or name+company).
     The `id` field is included in every record returned by **GET /lead-intelligence**.
@@ -1141,7 +1146,7 @@ async def get_lead(lead_id: str) -> dict:
     records = _load_lead_records()
     for r in records:
         if r.get("id") == lead_id:
-            return r
+            return await mask_blocked_phones(r, current_user)
     raise HTTPException(
         status_code = 404,
         detail      = f"Lead '{lead_id}' not found. Run recruiter discovery first or check the id.",
@@ -1152,7 +1157,7 @@ async def get_lead(lead_id: str) -> dict:
 # GET /download/json
 # ══════════════════════════════════════════════════════════════════════════════
 
-async def _report_job_dicts() -> list[dict] | None:
+async def _report_job_dicts(user: Any = None) -> list[dict] | None:
     """Every scraped job on record with its recruiter's contact info merged
     in (see report_service) — the shared dataset behind both downloads.
     Generated fresh from the DB per request; harvest runs no longer persist
@@ -1160,7 +1165,7 @@ async def _report_job_dicts() -> list[dict] | None:
     rows = await db_read(lambda db: HarvestRunService(db).list_all_jobs_for_report())
     if rows is None:
         return None
-    return merged_job_dicts(rows)
+    return await mask_blocked_phones(merged_job_dicts(rows), user)
 
 
 @router.get(
@@ -1172,13 +1177,15 @@ async def _report_job_dicts() -> list[dict] | None:
         404: {"description": "No harvest results found"},
     },
 )
-async def download_json() -> Response:
+async def download_json(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> Response:
     """
     Builds the JSON report on demand from every scraped job on record,
     with each job's recruiter-enriched email/phone merged in.
     Run a harvest first if the database is empty.
     """
-    job_dicts = await _report_job_dicts()
+    job_dicts = await _report_job_dicts(current_user)
     if not job_dicts:
         raise HTTPException(
             status_code = 404,
@@ -1206,13 +1213,15 @@ async def download_json() -> Response:
         404: {"description": "No harvest results found"},
     },
 )
-async def download_excel() -> Response:
+async def download_excel(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> Response:
     """
     Builds the Excel workbook on demand from every scraped job on record,
     with each job's recruiter-enriched email/phone merged in.
     Run a harvest first if the database is empty.
     """
-    job_dicts = await _report_job_dicts()
+    job_dicts = await _report_job_dicts(current_user)
     if not job_dicts:
         raise HTTPException(
             status_code = 404,

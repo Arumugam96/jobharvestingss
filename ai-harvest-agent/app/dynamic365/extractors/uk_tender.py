@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel
 
+from app.dynamic365 import keywords as kwm
 from app.dynamic365 import llm
 from app.dynamic365.config import get_settings
 from app.dynamic365.crawler import Page, crawl_one, run_config, short_error
@@ -130,10 +131,9 @@ async def _llm_refine(t: Tender, text: str) -> None:
     """Optional: let the LLM correct the work type and product list. No-op unless D365_LLM_ENABLED."""
     result = await llm.extract(
         _Refinement,
-        "Classify this public-sector procurement for a Microsoft Dynamics 365 partner. "
+        "Classify this public-sector procurement. "
         "service_type: support | implementation | upgrade_migration | consultancy | partner_framework. "
-        "d365_products: Dynamics products named (e.g. Business Central, Finance & Operations, "
-        "CRM / Customer Engagement, Power Platform, Dynamics GP).",
+        "d365_products: software products or technologies named in the text.",
         text[:20_000],
         t.source_url,
     )
@@ -198,11 +198,11 @@ def _period(*candidates: dict | None) -> tuple[date | None, date | None, date | 
     return None, None, None
 
 
-def map_ocds_release(cr: dict, notice_url: str) -> list[dict[str, Any]]:
+def map_ocds_release(cr: dict, notice_url: str, keyword: str | None = None) -> list[dict[str, Any]]:
     """Map an OCDS compiledRelease to Tender field dicts.
 
-    Returns one dict per D365-relevant lot when the procurement has several lots and only
-    some concern Dynamics; otherwise a single dict for the whole notice. Each dict carries
+    Returns one dict per lot that mentions the searched `keyword` when the procurement has
+    several lots and some do; otherwise a single dict for the whole notice. Each dict carries
     `_lot_id` (or None).
     """
     tender = cr.get("tender", {}) or {}
@@ -301,10 +301,10 @@ def map_ocds_release(cr: dict, notice_url: str) -> list[dict[str, Any]]:
             },
         }
 
-    if len(lots) > 1:
-        relevant = [l for l in lots if mentions_d365(f"{l.get('title', '')} {l.get('description', '')}")]
+    if keyword and len(lots) > 1:
+        relevant = [lot for lot in lots if kwm.matches(keyword, f"{lot.get('title', '')} {lot.get('description', '')}")]
         if relevant:
-            return [build(l) for l in relevant]
+            return [build(lot) for lot in relevant]
     return [build(None)]
 
 
@@ -381,7 +381,7 @@ async def extract_find_tender(spec: SourceSpec, page: Page | None, ctx: ExtractC
             resp.raise_for_status()
             records = resp.json().get("records") or []
             if records and records[0].get("compiledRelease"):
-                rows = map_ocds_release(records[0]["compiledRelease"], spec.url)
+                rows = map_ocds_release(records[0]["compiledRelease"], spec.url, spec.search_keyword)
         except Exception as e:  # API failure -> markdown fallback
             log.warning("OCDS API failed for %s (%s): %s", spec.url, ocid, e)
 

@@ -475,12 +475,13 @@ export function getPhoneSiblings(jobId, phone) {
  * where latest = { id, status, outcome, reason, revisit, called_by: {email, name},
  * called_at, job_id, job_title, company, contact_name, phone } — the "Contacted" badge. */
 
-/** GET /phone-verifications/contact-history?phone=… — every call to this number on any
+/** GET /phone-verifications/contact-history?phone=…&job_id=… — every call to this number on any
  * job, newest first (matched on its trailing 10 digits). Returns { phone, key, calls, jobs,
  * items: [{ ...latest fields, details, remarks, proof, can_edit }] } — proof `src` is blank
- * unless the viewer owns that log or is an admin. */
-export function getContactHistory(phone) {
-  return request(`/phone-verifications/contact-history${qs({ phone })}`);
+ * unless the viewer owns that log or is an admin. `jobId` (a job carrying the number) is
+ * needed when `phone` is masked — see lib/phoneMask.js. */
+export function getContactHistory(phone, jobId = "") {
+  return request(`/phone-verifications/contact-history${qs({ phone, job_id: jobId })}`);
 }
 
 /** GET /phone-verifications/logs/contacts — Phone logs "By contact": one row per number.
@@ -1166,9 +1167,8 @@ export function getD365Requests({ keywords = [], sources = [], also = [] } = {})
 }
 
 /** POST /dynamic365/runs — start a background crawl { keywords, optional_keywords, sources,
- * fresh, locations }. `keywords` are the starred ones (a lead must mention one);
- * `optionalKeywords` (unstarred) are searched too, paired with a starred keyword, and never
- * required. `locations` (web search only) is added to its search phrasings; leave it
+ * fresh, locations }. `keywords` are the starred ones, searched first;
+ * `optionalKeywords` (unstarred) are searched after them, each on its own. `locations` (web search only) is added to its search phrasings; leave it
  * undefined for the server's default (United Arab Emirates), [] for no location. Returns the
  * run ({ id, status, done, total, current, report, error, … }). 409 while another run is
  * active — the body's `detail.run` is that run, so the caller can follow it instead. */

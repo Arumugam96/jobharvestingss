@@ -12,7 +12,6 @@ entry is the canonical spelling used in searches.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
 from functools import lru_cache
 
 ALIAS_GROUPS: list[list[str]] = [
@@ -103,10 +102,9 @@ def same_product(a: str, b: str) -> bool:
 
 
 # --------------------------------------------------------------------------- unstarred keywords
-# Starred keywords are searched one by one (a lead must mention at least ONE of them, so they
-# are never ANDed into one query). Each unstarred keyword is searched paired with a starred
-# one ('Dynamics 365 Business Central'): precise, and its results almost always pass the
-# starred check, which still decides what is saved.
+# Every keyword, starred or not, is searched on its own; keywords are never combined into one
+# query. Unstarred ones are searched after the starred ones, and the starred check still
+# decides what is saved.
 
 
 def optional_terms(starred: list[str], optional: list[str]) -> list[str]:
@@ -117,38 +115,6 @@ def optional_terms(starred: list[str], optional: list[str]) -> list[str]:
         if k and not any(same_product(k, s) for s in [*starred, *out]):
             out.append(k)
     return out
-
-
-@dataclass(frozen=True)
-class Pair:
-    starred: str  # as the user typed it
-    optional: str  # as the user typed it
-
-    @property
-    def query(self) -> str:
-        """Both canonical spellings: 'Dynamics 365 Business Central'. When the unstarred one
-        already contains the starred one ('Dynamics 365 Sales'), it is used alone."""
-        s, o = canonical(self.starred), canonical(self.optional)
-        return o if s.lower() in o.lower() else f"{s} {o}"
-
-
-def pairs(starred: list[str], optional: list[str], limit: int | None = None) -> list[Pair]:
-    """Each unstarred keyword with each starred one, starred-major: every unstarred keyword is
-    paired with the first starred keyword before any is paired with the second, so a `limit`
-    cuts repeats first. Spellings of one keyword are searched once."""
-    stars: list[str] = []
-    for s in (s.strip() for s in starred):
-        if s and not any(same_product(s, x) for x in stars):
-            stars.append(s)
-    out: list[Pair] = []
-    seen: set[str] = set()
-    for s in stars:
-        for o in optional_terms(stars, optional):
-            p = Pair(s, o)
-            if p.query.lower() not in seen:
-                seen.add(p.query.lower())
-                out.append(p)
-    return out if limit is None else out[: max(limit, 0)]
 
 
 def evidence(keyword: str, text: str | None, width: int = 220) -> str | None:

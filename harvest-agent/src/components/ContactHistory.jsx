@@ -5,11 +5,12 @@ import { PHONE_STATUSES, PhoneVerifyStyles, outcomeInfo } from "./PhoneVerify";
 
 /* Per-number call history across jobs. The same recruiter posts many jobs and each
  * harvest makes new job rows, so calls are looked up by the number (its trailing 10
- * digits, server-side), every caller's included. It informs — nothing is blocked:
- * the assigned user decides whether to call, skip or release the job.
+ * digits, server-side), every caller's included. It informs: the assigned user decides
+ * whether to call, skip or release the job. Only do-not-call / invalid numbers are
+ * blocked — hidden from non-admins (lib/phoneMask.js).
  *
- *  * ContactedBadge — compact "Contacted · N" next to the POC name on the jobs table,
- *    coloured by the latest outcome's tone, with a one-line hover summary.
+ *  * ContactedBadge — the last call's outcome and age ("Not interested · 3d ago") next to
+ *    the POC name on the jobs table, coloured by its tone, with a one-line hover summary.
  *  * ContactTimeline — the full timeline (GET /phone-verifications/contact-history),
  *    used by the job detail recruiter card and the Phone logs "By contact" rows.
  *
@@ -64,15 +65,44 @@ export function hasEarlierCalls(summary, jobId) {
   return !!summary && (summary.jobs > 1 || (summary.latest && summary.latest.job_id !== jobId));
 }
 
-/** "Contacted · N" badge for a number's summary { calls, jobs, latest }. */
+// Badge wording for outcomes whose full label is too long for the POC cell.
+const BADGE_LABELS = {
+  good_response: "Interested",
+  connect_back: "Call back",
+  share_details: "Send details",
+  not_right_poc: "Not the right POC",
+  position_closed: "Position closed",
+  do_not_call: "Do not call",
+  no_answer: "No answer",
+  busy: "Busy",
+  unreachable: "Not reachable",
+  invalid_number: "Invalid number",
+  disconnected: "Disconnected",
+  voicemail: "Voicemail",
+};
+
+/** Compact age of an ISO time: "today", "3d ago", "2mo ago", "1y ago" ("" when invalid). */
+function shortAge(iso) {
+  const t = iso ? new Date(iso).getTime() : NaN;
+  if (Number.isNaN(t)) return "";
+  const d = Math.floor(Math.max(0, Date.now() - t) / 86400000);
+  if (d < 1) return "today";
+  if (d < 30) return `${d}d ago`;
+  return d < 365 ? `${Math.floor(d / 30)}mo ago` : `${Math.floor(d / 365)}y ago`;
+}
+
+/** Last-outcome badge ("Not interested · 3d ago") for a number's summary
+ * { calls, jobs, latest }; the hover adds who called, on which job and how many calls. */
 export function ContactedBadge({ summary }) {
   if (!summary?.latest) return null;
   const { latest, calls } = summary;
-  const title = callSummaryLine(latest) + (latest.job_title ? ` · on ${latest.job_title}` : "");
+  const title = callSummaryLine(latest) + (latest.job_title ? ` · on ${latest.job_title}` : "")
+    + (calls > 1 ? ` · ${calls} calls in total` : "");
+  const label = BADGE_LABELS[latest.outcome] || callLabel(latest.status, latest.outcome);
   return (
     <span className={`pvm-hbadge ${callTone(latest.status, latest.outcome)}`} title={title}
       style={{ flex: "none", whiteSpace: "nowrap", cursor: "default" }} aria-label={`Contacted before: ${title}`}>
-      Contacted{calls > 1 ? ` · ${calls}` : ""}
+      {[label, shortAge(latest.called_at)].filter(Boolean).join(" · ")}
     </span>
   );
 }
@@ -94,18 +124,19 @@ const tlStyles = `
 
 /** Timeline of every call to `phone` on any job, newest first. Loads on mount / when
  * `phone` changes (lazily — not part of any table load). Calls on `currentJobId` say
- * "on this job"; others link to their job. `showRemarks` adds each call's comments. */
-export function ContactTimeline({ phone, currentJobId = null, showRemarks = false, emptyText = "No calls logged to this number yet." }) {
+ * "on this job"; others link to their job. `showRemarks` adds each call's comments.
+ * `lookupJobId` (default currentJobId): a job carrying the number, for a masked one. */
+export function ContactTimeline({ phone, currentJobId = null, lookupJobId = currentJobId, showRemarks = false, emptyText = "No calls logged to this number yet." }) {
   const [state, setState] = useState({ loading: true, error: "", items: [] });
   useEffect(() => {
     if (!phone) { setState({ loading: false, error: "", items: [] }); return undefined; }
     let cancelled = false;
     setState((s) => ({ ...s, loading: true, error: "" }));
-    getContactHistory(phone)
+    getContactHistory(phone, lookupJobId || "")
       .then((res) => { if (!cancelled) setState({ loading: false, error: "", items: res?.items || [] }); })
       .catch((e) => { if (!cancelled) setState({ loading: false, error: e?.message || "Could not load call history", items: [] }); });
     return () => { cancelled = true; };
-  }, [phone]);
+  }, [phone, lookupJobId]);
 
   if (state.loading) return <div className="cht-empty">Loading call history…</div>;
   if (state.error) return <div className="cht-empty">{state.error}</div>;

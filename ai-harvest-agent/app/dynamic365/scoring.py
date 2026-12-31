@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from datetime import date
 
+from app.dynamic365 import keywords as kwm
 from app.dynamic365.config import get_settings
 from app.dynamic365.models import Signal, Tender
 
@@ -28,6 +29,12 @@ def apply_renewal_date(t: Tender) -> None:
     t.renewal_date = t.extension_end or t.contract_end or t.tender_deadline
 
 
+def _mentioned(lead: Tender | Signal, body: str | None) -> list[str]:
+    """The keywords whose search found the lead that its own text really mentions."""
+    keywords = [*(lead.search_keywords or []), *(lead.optional_keywords or [])]
+    return kwm.matched_keywords(keywords, f"{lead.title}\n{body or ''}")
+
+
 @dataclass
 class Score:
     score: int
@@ -40,9 +47,9 @@ def score_tender(t: Tender, today: date | None = None) -> Score:
     window_days = get_settings().renewal_window_days
     pts, reasons = 0, []
 
-    if t.d365_products:
+    if mentioned := _mentioned(t, t.description):
         pts += 20
-        reasons.append(f"Dynamics stack: {', '.join(t.d365_products)}")
+        reasons.append(f"Mentions {', '.join(mentioned)}")
     if t.service_type in _SERVICE_WEIGHT:
         pts += _SERVICE_WEIGHT[t.service_type]
         reasons.append(f"Work type: {t.service_type.replace('_', ' ')}")
@@ -88,9 +95,9 @@ def score_signal(s: Signal, today: date | None = None) -> Score:
     if s.intent in _INTENT_WEIGHT:
         pts += _INTENT_WEIGHT[s.intent]
         reasons.append(f"Intent: {s.intent.replace('_', ' ')}")
-    if s.d365_products:
+    if mentioned := _mentioned(s, s.summary):
         pts += 15
-        reasons.append(f"Products: {', '.join(s.d365_products)}")
+        reasons.append(f"Mentions {', '.join(mentioned)}")
     if s.from_system and s.to_system:
         pts += 10
         reasons.append(f"Migration {s.from_system} -> {s.to_system}")

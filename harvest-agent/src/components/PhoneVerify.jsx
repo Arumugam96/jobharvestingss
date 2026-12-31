@@ -5,6 +5,7 @@ import {
   CornerUpRight, Ban, Upload, ChevronRight, ChevronDown, Paperclip, RefreshCw, AlertCircle,
 } from "lucide-react";
 import { GLASS_MODAL } from "../theme";
+import { isMaskedPhone, maskPhone } from "../lib/phoneMask";
 import { getPhoneCallHistory, getPhoneSiblings, getPhoneVerifications, removePhoneFlag, updatePhoneCallLog } from "../api";
 import { phoneKey } from "../lib/jobsData";
 
@@ -136,10 +137,14 @@ const suggestedWhen = (c) => (c?.preset ? RETRY_PRESETS[c.preset]() : c?.when ? 
 const fmtTime = (iso) => {
   try { return new Date(iso).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }); } catch { return ""; }
 };
+/** Same number? A masked one (lib/phoneMask.js) is compared by its visible digits. */
+const samePhone = (a, b) => (isMaskedPhone(a) || isMaskedPhone(b)
+  ? maskPhone(a) === maskPhone(b) : phoneKey(a) === phoneKey(b));
+
 /** `call` when it was made to `phone` (same trailing-10-digit key — an inherited call was
  * dialed as formatted on its own job), else null. `own`: null for an inherited call. */
 export const callForPhone = (call, phone, { own = false } = {}) =>
-  (call && phone && phoneKey(call.phone) === phoneKey(phone) && !(own && call.inherited) ? call : null);
+  (call && phone && samePhone(call.phone, phone) && !(own && call.inherited) ? call : null);
 
 // Server call view → the call shape the badge, history and modal read.
 export const callFromView = (v) => (v ? {

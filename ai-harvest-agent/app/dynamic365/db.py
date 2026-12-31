@@ -70,6 +70,19 @@ def merge_keywords(*lists: list[str] | None) -> list[str]:
     return out
 
 
+async def touch_existing(session: AsyncSession, row: Tender | Signal) -> bool:
+    """If a richer row is already saved for `row.uid` (as a tender or a signal), only add the
+    keywords that found it again and return True."""
+    for model in (Tender, Signal):
+        old = (await session.exec(select(model).where(model.uid == row.uid))).first()
+        if old and old.extraction_method != row.extraction_method:
+            old.search_keywords = merge_keywords(old.search_keywords, row.search_keywords)
+            old.optional_keywords = merge_keywords(old.optional_keywords, row.optional_keywords)
+            session.add(old)
+            return True
+    return False
+
+
 async def upsert(session: AsyncSession, row: Tender | Signal) -> None:
     """Insert or replace by `uid`. `search_keywords` and `optional_keywords` accumulate:
     re-reading a page (from another search, or the sources.yaml radar) never drops the

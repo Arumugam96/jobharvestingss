@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.dependencies import get_current_user, get_db_session
 from app.models.auth import AuthenticatedUser
 from app.services import reminder_service as rs
+from app.services.phone_mask_service import mask_blocked_phones
 
 logger = structlog.get_logger(__name__)
 
@@ -54,7 +55,8 @@ async def list_reminders(
     reminders and phone-log reminders (call views with `follow_up_due_at`); every
     owner's for admins."""
     return {"items": await rs.list_reminders(db, current_user),
-            "calls": await rs.list_call_reminders(db, current_user)}
+            "calls": await mask_blocked_phones(
+                await rs.list_call_reminders(db, current_user), current_user, db)}
 
 
 @router.post("/items", status_code=status.HTTP_201_CREATED, summary="Create a reminder")

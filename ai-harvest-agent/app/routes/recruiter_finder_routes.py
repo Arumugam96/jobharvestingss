@@ -45,6 +45,7 @@ from app.services import (
     apollo_account_credits, apollo_budget, apollo_phone_service, recruiter_finder_budget,
 )
 from app.services.apollo_client import ApolloAPIError
+from app.services.phone_mask_service import mask_blocked_phones
 from app.services.recruiter_finder_import import parse_and_validate
 from app.services.recruiter_finder_service import (
     FinderJobBusyError,
@@ -257,11 +258,12 @@ async def single_search(
     if not (body.company.strip() or body.person_name.strip() or body.linkedin_url.strip()):
         raise HTTPException(status_code=422, detail="Enter a company, a person's name, or a LinkedIn URL.")
     await _require_apollo_credits()
-    return await _flag_if_credits_exhausted(await run_single(
+    out = await _flag_if_credits_exhausted(await run_single(
         company=body.company, location=body.location, persona=body.persona, reveal=body.reveal,
         person_name=body.person_name, linkedin_url=body.linkedin_url, domain=body.domain,
         count=body.count, requested_by=current_user.email,
     ))
+    return await mask_blocked_phones(out, current_user)
 
 
 @router.post("/recruiter-finder/candidates")
@@ -303,10 +305,11 @@ async def reveal(
     if not body.selections:
         raise HTTPException(status_code=422, detail="Select at least one contact to reveal.")
     await _require_apollo_credits()
-    return await _flag_if_credits_exhausted(await reveal_candidates(
+    out = await _flag_if_credits_exhausted(await reveal_candidates(
         selections=[s.model_dump() for s in body.selections],
         reveal=body.reveal, requested_by=current_user.email,
     ))
+    return await mask_blocked_phones(out, current_user)
 
 
 # ── Job status / items / retry ───────────────────────────────────────────────
@@ -364,7 +367,7 @@ async def job_items(
         db, job_id, statuses=statuses, limit=page_size, offset=(page - 1) * page_size
     )
     return {"total": total, "page": page, "page_size": page_size, "bucket": bucket,
-            "items": [_item_dict(r) for r in rows]}
+            "items": await mask_blocked_phones([_item_dict(r) for r in rows], current_user, db)}
 
 
 @router.post("/recruiter-finder/jobs/{job_id}/retry")
@@ -467,10 +470,11 @@ async def history_log_endpoint(
 ) -> Any:
     """Filterable, paginated history of every contact revealed from Single search
     (company browse or specific person) + tenant-wide KPIs and filter facets."""
-    return await history_log(
+    out = await history_log(
         db, q=q.strip(), company=company, email_status=email_status, confidence=confidence,
         period=period, page=page, page_size=page_size,
     )
+    return await mask_blocked_phones(out, current_user, db)
 
 
 @router.get("/recruiter-finder/recent-contacts")
@@ -480,12 +484,13 @@ async def recent_contacts(
 ) -> Any:
     """Recent Finder-sourced contacts from this workspace's `recruiters` store."""
     rows = await list_recent_contacts(db, limit=12)
-    return {"contacts": [{
+    contacts = [{
         "name": r.person_name, "title": r.designation, "company": r.company_name,
         "domain": r.company_domain, "email": r.official_email_id, "email_status": r.email_status,
         "phone": r.contact_number, "phone_status": r.phone_status, "confidence": r.confidence_score,
         "requested_by": r.requested_by, "linkedin_url": r.linkedin_profile_url,
-    } for r in rows]}
+    } for r in rows]
+    return {"contacts": await mask_blocked_phones(contacts, current_user, db)}
 
 
 # ── Async phone reveal (Apollo webhook) ──────────────────────────────────────
@@ -505,9 +510,10 @@ async def phone_status(
     """Latest async phone-request state per Apollo person id / finder item id —
     ``{persons: {id: {phone_status, phone, phone_type, dnc_status}}, items: {…}}``.
     The UI polls this while any visible row is PENDING. Tenant-scoped."""
-    return await apollo_phone_service.phone_status_for(
+    out = await apollo_phone_service.phone_status_for(
         db, person_ids=_csv(person_ids), item_ids=_csv(item_ids),
     )
+    return await mask_blocked_phones(out, current_user, db)
 
 
 @router.get("/recruiter-finder/apollo-webhook-events")

@@ -39,15 +39,17 @@ from typing import Any
 from uuid import uuid4
 
 import structlog
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.agents.orchestrator_agent import OrchestratorAgent, OrchestratorResult
 from app.config import get_settings
+from app.core.dependencies import get_current_user
 from app.core.exceptions import DailyJobLimitExceededError, JobAlreadyRunningError, LLMUnavailableError
 from app.core.proactor import needs_proactor, run_in_proactor
 from app.core.tenant_context import get_current_tenant_id
+from app.models.auth import AuthenticatedUser
 from app.models.harvest_run import HarvestRunORM
 from app.services.config_service import ConfigService
 from app.services.email_service import EmailSender
@@ -64,6 +66,7 @@ from app.services.harvest_run_service import (
 from app.services.harvest_backup_service import write_harvest_backup
 from app.services import run_guard
 from app.services.job_tracker import JobTracker
+from app.services.phone_mask_service import mask_blocked_phones
 from app.services.reenrichment_service import run_reenrichment_sweep  # noqa: F401 — sweep disabled below; kept for tests' monkeypatch
 from app.services.report_service import compute_harvest_insights, merged_job_dicts
 from app.services.run_history_service import RunHistoryService
@@ -1549,7 +1552,10 @@ async def get_run_history_contact_match(
 
 
 @router.get("/run-history/{run_id}", status_code=status.HTTP_200_OK)
-async def get_run_history_entry(run_id: str) -> Any:
+async def get_run_history_entry(
+    run_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> Any:
     """Return a single run history entry by run_id.
 
     GET /run-history lists orchestrator runs (source IS NULL) AND LinkedIn Home
@@ -1575,7 +1581,7 @@ async def get_run_history_entry(run_id: str) -> Any:
                 status_code=404,
                 content={"detail": f"No result found for run_id '{run_id}'"},
             )
-        return _run_to_history_entry(run)
+        return await mask_blocked_phones(_run_to_history_entry(run), current_user)
 
     entry = run
     if entry is None:
@@ -1583,4 +1589,4 @@ async def get_run_history_entry(run_id: str) -> Any:
             status_code=404,
             content={"detail": f"No result found for run_id '{run_id}'"},
         )
-    return entry
+    return await mask_blocked_phones(entry, current_user)

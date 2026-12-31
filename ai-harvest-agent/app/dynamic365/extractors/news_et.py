@@ -2,7 +2,7 @@
 
 A topic page (e.g. /topic/microsoft-dynamics-365) lists recent articles as
 `<h2><a href=".../articleshow/<id>.cms">title</a></h2>` followed by a summary `<p>` and a
-`<time>`. Each relevant article becomes one news Signal (uid = article URL, so an article
+`<time>`. Every article on the page becomes one news Signal (uid = article URL, so an article
 listed on several topic pages is stored once).
 
 The listing is fetched with plain HTTP (the site serves it without JavaScript or a bot
@@ -10,7 +10,7 @@ challenge); the Crawl4AI browser is only a fallback. Article bodies are not fetc
 listing snippet is enough to qualify the lead, and the article link is kept on the row.
 """
 import re
-from datetime import date, timedelta
+from datetime import date
 from typing import Any, Literal
 from urllib.parse import urljoin, urlparse
 
@@ -21,20 +21,9 @@ from app.dynamic365 import llm
 from app.dynamic365.crawler import Page, crawl_one, short_error
 from app.dynamic365.extractors.base import ExtractContext, ExtractionError, SourceSpec
 from app.dynamic365.models import Signal
-from app.dynamic365.text_utils import detect_d365_products, mentions_d365, parse_date
+from app.dynamic365.text_utils import detect_d365_products, parse_date
 
-# Topic pages also list years-old articles; older than this they are not a lead any more.
-MAX_AGE_DAYS = 730
-MAX_ROWS = 25
-
-# An article is kept when it is about Dynamics or the wider ERP/CRM market a Dynamics
-# partner sells into. Topic pages mix in loosely related stories (generic AI, Windows).
-_RELEVANT = re.compile(
-    r"\bERP\b|\bCRM\b|enterprise resource planning|business central|navision|dynamics\s*(?:365|gp|nav|ax)"
-    r"|digital transformation|finance (?:and|&) operations|\bSAP\b|oracle (?:fusion|netsuite|erp)|netsuite"
-    r"|e-?invoic",
-    re.I,
-)
+MAX_INSIGHTS = 25  # articles per page the LLM summarises; the rest are saved from the listing
 
 Intent = Literal["migration", "implementation", "e_invoicing", "partner_search", "market_info"]
 
@@ -98,32 +87,12 @@ def parse_topic_page(html: str, base_url: str) -> list[dict[str, Any]]:
     return rows
 
 
-def recent(row: dict[str, Any], today: date | None = None) -> bool:
-    today = today or date.today()
-    return not (row["published"] and row["published"] < today - timedelta(days=MAX_AGE_DAYS))
-
-
-def relevant(row: dict[str, Any], today: date | None = None) -> bool:
-    """For a configured topic page (no keyword): recent, and about Dynamics / ERP / CRM.
-    Keyword-search pages are judged by the LLM instead (see extract_et_topic)."""
-    text = f"{row['title']} {row.get('summary') or ''}"
-    return recent(row, today) and (mentions_d365(text) or bool(_RELEVANT.search(text)))
-
-
-async def _about_keyword(rows: list[dict[str, Any]], keyword: str) -> list[dict[str, Any]]:
-    """The articles the LLM judges to be about the keyword. ET's topic search matches loosely
-    ('data engineering' also returns data-centre and aircraft-engine stories). With the LLM
-    off or failing, every recent article on the page is kept (no filtering)."""
-    keep = await llm.judge_relevance(keyword, [f"{r['title']} — {r.get('summary') or ''}" for r in rows])
-    return rows if keep is None else [rows[i] for i in keep]
-
-
 class ArticleInsight(BaseModel):
     index: int = Field(description="The [n] number of the article in the list")
     organisation: str | None = Field(None, description="Company the story is about (the buyer, not the vendor), if named")
     intent: Intent
     d365_products: list[str] = Field(default_factory=list)
-    insight: str = Field(description="One sentence: why this matters to a Microsoft Dynamics 365 partner")
+    insight: str = Field(description="One sentence: why this matters to a team looking for new business")
 
 
 class ListingInsights(BaseModel):
@@ -132,8 +101,8 @@ class ListingInsights(BaseModel):
 
 _LLM_INSTRUCTIONS = (
     "These are Economic Times news snippets (India). For each numbered article, identify the organisation the "
-    "story is about, the buying intent for a Microsoft Dynamics 365 partner (migration | implementation | "
-    "e_invoicing | partner_search | market_info), the Dynamics/ERP products named, and one-sentence insight. "
+    "story is about, the buying intent (migration | implementation | "
+    "e_invoicing | partner_search | market_info), the products or technologies named (d365_products), and one-sentence insight. "
     "Use only what the snippet states."
 )
 
@@ -161,18 +130,14 @@ async def extract_et_topic(spec: SourceSpec, page: Page | None, ctx: ExtractCont
     articles = parse_topic_page(html, spec.url)
     if not articles:
         raise ExtractionError("No articles found on the Economic Times page (the page layout may have changed)")
-    if spec.search_keyword:
-        rows = await _about_keyword([a for a in articles if recent(a)], spec.search_keyword)
-    else:
-        rows = [a for a in articles if relevant(a)]
-    rows = rows[:MAX_ROWS]
+    rows = articles
     topic = _topic(spec.url)
 
     insights: dict[int, ArticleInsight] = {}
     if rows:
         listing = "\n\n".join(
             f"[{i}] {r['title']}\n{r.get('summary') or ''}\nPublished: {r['published'] or 'unknown'}"
-            for i, r in enumerate(rows)
+            for i, r in enumerate(rows[:MAX_INSIGHTS])
         )
         ext = await llm.extract(ListingInsights, _LLM_INSTRUCTIONS, listing, spec.url)
         if ext is not None:
@@ -208,4 +173,4 @@ async def extract_et_topic(spec: SourceSpec, page: Page | None, ctx: ExtractCont
     return signals
 
 
-__all__ = ["extract_et_topic", "parse_topic_page", "relevant"]
+__all__ = ["extract_et_topic", "parse_topic_page"]

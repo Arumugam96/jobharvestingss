@@ -6,6 +6,7 @@ import useCountUp from "../useCountUp";
 import { C, SRC_TONES, STATUS_TONES, SIZE_TIER_STYLE } from "../theme";
 import { contactParts } from "../lib/jobsData";
 import { FEED_STATUSES } from "../lib/feedStatus";
+import { HIDDEN_PHONE_TITLE, isMaskedPhone } from "../lib/phoneMask";
 
 /** WhatsApp logo as an inline SVG in `currentColor` (lucide has no brand icons). */
 export const WhatsAppIcon = ({ size = 16 }) => (
@@ -431,10 +432,13 @@ function SrcTag({ variant, children }) {
  */
 export function DualContact({ parts: partsProp, scraped, recruiter, company, fallback, link, cls }) {
   const dash = <span style={{ color: "#94A3B8" }}>—</span>;
-  /** The value as an ellipsized `mailto:`/`tel:` link with the full value as tooltip. */
-  const anchor = (val) => (
+  /** The value as an ellipsized `mailto:`/`tel:` link with the full value as tooltip;
+   * a hidden (masked) number is plain text. */
+  const anchor = (val) => (isMaskedPhone(val) ? (
+    <span className="ha-contact-val" style={{ color: "#94A3B8", cursor: "default" }} title={HIDDEN_PHONE_TITLE}>{val}</span>
+  ) : (
     <a className={cls + " ha-contact-val"} href={link + val} title={val}>{val}</a>
-  );
+  ));
 
   // Distinct, present values in priority order — the same contactParts() the
   // filters/stats/CSV use (via jobContact), so a shown value is always counted.

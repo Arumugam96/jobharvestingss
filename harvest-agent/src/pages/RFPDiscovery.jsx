@@ -6,13 +6,13 @@
  *   Field 1 · Keywords     manual multi-add (Enter, comma or Tab commits a keyword;
  *                          paste splits on commas / newlines). Keywords show as
  *                          pills below the input with an empty star; the user
- *                          clicks a star to mark that keyword required (a lead
- *                          must mention a starred keyword). No keyword is preset.
- *                          Unstarred pills are searched too, each paired with a
- *                          starred keyword ("Dynamics 365 Business Central"), but
- *                          never required; the table shows each lead's most
- *                          relevant tags ("+" for unstarred, the "Also mentions"
- *                          filter). Pills animate with FLIP (useFlipList).
+ *                          clicks a star to mark it as a main keyword. Main
+ *                          keywords are searched first and at least one is needed;
+ *                          unstarred ones are searched after them, while each
+ *                          source's limit allows. Every keyword gets its own
+ *                          search, and everything a search returns is listed: a tag
+ *                          with "?" means the result's text does not mention the
+ *                          keyword. Pills animate with FLIP (useFlipList).
  *   Field 2 · Connections  grouped multi-select of the sites where governments
  *                          and companies publish RFPs, plus "LinkedIn posts"
  *                          (LinkedIn post search for the same keywords)
@@ -20,7 +20,7 @@
  * API (Dynamics 365 lead radar, ai-harvest-agent/app/dynamic365/routes.py)
  *   GET  /dynamic365/connections   -> the Connections picker
  *   GET  /dynamic365/requests      -> table rows (?keywords=&sources=&also=; also =
- *                                     the unstarred pills, tags only, never filters)
+ *                                     the unstarred keywords)
  *   POST /dynamic365/runs          -> start a crawl { keywords, sources }; 409 while
  *                                     another run is active (detail.run = that run)
  *   GET  /dynamic365/runs[/{id}]   -> poll progress { status, done, total, current }
@@ -41,6 +41,7 @@ import {
 import { openInNewTab } from '../lib/openLink';
 import { useHarvestData } from '../HarvestDataContext';
 import StopHarvestButton from '../components/StopHarvestModal';
+import { PAGE_SIZE_OPTIONS } from '../components/JobsTable';
 import { FEED_MODES, feedLeadKind, pollHarvestJob } from '../linkedinFeed';
 import { makeStallWatch, STALL_WARN_MSG } from '../stallWatch';
 import {
@@ -76,18 +77,18 @@ const MAX_KEYWORDS = 25; // keywords per search; both run APIs cap the list at 2
 
 /* ── keyword pills ───────────────────────────────────────────────────────────
  * Each keyword is { id, text, starred }. Typed keywords start unstarred; the
- * user clicks a star to make one required. Only starred (required) keywords are
- * sent to the runs; unstarred pills are kept as suggestions.
+ * user clicks a star to mark a main one. Starred keywords are searched first,
+ * unstarred ones after them.
  * ------------------------------------------------------------------------- */
 let kwSeq = 0;
 const newKeyword = (text, starred = false) => ({ id: `kw${++kwSeq}`, text, starred });
 const seedKeywords = () => [];
-// required first, then suggestions; stable within a group
+// starred first, then unstarred; stable within a group
 const orderKeywords = (list) => [...list].sort((a, b) => b.starred - a.starred);
 
 /* ── LinkedIn source ─────────────────────────────────────────────────────────
  * Not a dynamic365 channel: picking it starts the LinkedIn Feed harvest (post
- * search for the starred keywords and unstarred pairs, LI_MAX_QUERIES in all)
+ * search, one query per keyword, starred first, LI_MAX_QUERIES in all)
  * next to the RFP crawl. Its leads are
  * scraped_jobs rows (source "LinkedIn Feed") mapped onto this table's row shape.
  * ------------------------------------------------------------------------- */
@@ -95,29 +96,22 @@ const orderKeywords = (list) => [...list].sort((a, b) => b.starred - a.starred);
  * location is added to its search phrasings; the server sends the choices and the default
  * (United Arab Emirates) with GET /dynamic365/connections, plus its per-run search cap. */
 const WEB_ID = 'web-search';
+const SAM_ID = 'sam-gov';
 // Channels with their own summary line in the run report (not one line per keyword search)
-const RUN_CHANNEL_IDS = [WEB_ID, 'sam-gov'];
-const WEB_LEAD_TYPES = [['tender', 'tender'], ['buyer_request', 'buyer request'], ['buying_news', 'news item']];
+const RUN_CHANNEL_IDS = [WEB_ID, SAM_ID];
+const WEB_LEAD_TYPES = [['tender', 'tender'], ['buyer_request', 'buyer request'], ['buying_news', 'news item'],
+  ['vendor', 'vendor page'], ['info', 'article'], ['job', 'job ad'], ['other', 'other page']];
 
 const LI_ID = 'linkedin-posts';
-// LinkedIn post search: starred keywords + unstarred pairs, at most this many queries in all
+// LinkedIn post search: one query per keyword, starred first, at most this many in all
 // (every query keeps the shared harvest browser busy for several more minutes). See
-// sources.yaml keyword_pairs for the RFP sites' own limit.
+// sources.yaml unstarred_keywords for the RFP sites' own limit.
 const LI_MAX_QUERIES = 4;
 
-/** Unstarred keywords paired with starred ones, starred-major ('Dynamics 365 Business
- * Central'), like the backend's keywords.pairs (which also folds alias spellings). */
-const pairQueries = (starred, optional) => {
-  const out = [];
-  starred.forEach((s) => optional.forEach((o) => {
-    const q = o.toLowerCase().includes(s.toLowerCase()) ? o : `${s} ${o}`;
-    if (!out.some((x) => x.toLowerCase() === q.toLowerCase())) out.push(q);
-  }));
-  return out;
-};
-/** LinkedIn queries for a run: every starred keyword, then pairs up to LI_MAX_QUERIES. */
+/** LinkedIn queries for a run, one keyword each: every starred one, then unstarred ones up
+ * to LI_MAX_QUERIES. */
 const linkedinQueries = (starred, optional) =>
-  uniq([...starred, ...pairQueries(starred, optional)]).slice(0, Math.max(LI_MAX_QUERIES, starred.length));
+  uniq([...starred, ...optional]).slice(0, Math.max(LI_MAX_QUERIES, starred.length));
 
 const LI_SOURCE = {
   id: LI_ID, name: 'LinkedIn posts', domain: 'linkedin.com', searchable: true, linkedin: true,
@@ -179,6 +173,21 @@ async function loadLinkedin() {
 }
 
 const uniq = (list) => [...new Set(list)];
+/** What to tell the user when SAM.gov refused a run's calls (report.sam.limit_reached): the
+ * daily limit, how much was searched, and when to retry (SAM.gov's own time, shown local). */
+const samLimitNotice = (sam) => {
+  if (!sam?.limit_reached) return null;
+  const at = sam.retry_at ? new Date(sam.retry_at) : null;
+  const when = at && !Number.isNaN(at.getTime())
+    ? `Try again after ${at.toLocaleString(undefined, {
+      day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+    })}.`
+    : 'Try again after the limit resets.';
+  const reach = sam.calls > 1
+    ? 'SAM.gov was only partly searched, so some leads may be missing.'
+    : 'SAM.gov was not searched.';
+  return `${reach} ${when}`;
+};
 const joinMsg = (prev, msg) => (prev ? `${prev} ${msg}` : msg);
 /** Minutes:seconds for the LinkedIn run clock (those runs take minutes, not seconds). */
 const fmtClock = (ms) => {
@@ -344,8 +353,10 @@ const POLL_MS = 2000;
 const daysUntil = (iso) =>
   iso ? Math.ceil((new Date(`${iso}T23:59:59`).getTime() - Date.now()) / 864e5) : null;
 
-/** Still open first, undated next, already closed last. */
+/** Still open first, undated / planned / renewals next, already closed last. */
 const openRank = (row) => {
+  if (row.type === 'Closed') return 2;
+  if (row.type === 'Renewal' || row.type === 'Planned') return 1;
   const d = daysUntil(row.due);
   if (d === null) return 1;
   return d < 0 ? 2 : 0;
@@ -423,7 +434,7 @@ function facetMany(rows, getList) {
 /** The keyword tags a row shows: the starred keywords that found it (all of them). */
 const rowKeywords = (row) => row.matchedKeywords || (row.keyword ? [row.keyword] : []);
 /** Unstarred keywords tagged on the row (GET /dynamic365/requests: the strong / medium ones
- * among the page's unstarred pills and the ones whose paired search found it). */
+ * among the page's unstarred pills and the ones whose search found it). */
 const rowAlso = (row) => row.alsoKeywords || [];
 const alsoKeyOf = (list) => list.join('\n');
 
@@ -501,6 +512,7 @@ const DUE_TONE = {
 };
 
 function dueBadge(row) {
+  if (row.type === 'Closed') return { tone: 'closed', text: row.due ? `Closed · ${fmtDate(row.due)}` : 'Closed' };
   const left = daysUntil(row.due);
   // News / forum signals rarely carry a deadline; that is not "to be confirmed".
   if (left === null) return { tone: 'tbc', text: row.lead_kind === 'signal' ? '—' : 'TBC' };
@@ -536,6 +548,7 @@ function SkeletonTr({ cols }) {
 const TAG_WHY = {
   strong: 'its search found this lead, or it is in the title',
   medium: 'mentioned more than once',
+  unconfirmed: 'its search returned this result, but the text does not mention it',
 };
 
 /** The lead's most relevant keyword tags (server `tags`, at most 3): starred keywords that
@@ -546,11 +559,16 @@ function KeywordTags({ row }) {
   return (
     <div className="rfpd-kwcell">
       {tags.map((t) => (t.starred
-        ? <span key={`m:${t.keyword}`} className="rfpd-kwtag" title={t.keyword}>{t.keyword}</span>
+        ? (
+          <span key={`m:${t.keyword}`} className={`rfpd-kwtag${t.strength === 'unconfirmed' ? ' is-also' : ''}`}
+            title={t.strength === 'unconfirmed' ? `${t.keyword}: ${TAG_WHY.unconfirmed}` : t.keyword}>
+            {t.keyword}{t.strength === 'unconfirmed' ? ' ?' : ''}
+          </span>
+        )
         : (
           <span key={`a:${t.keyword}`} className="rfpd-kwtag is-also"
             title={`Unstarred keyword: ${TAG_WHY[t.strength] || 'mentioned'}`}>
-            +{t.keyword}
+            +{t.keyword}{t.strength === 'unconfirmed' ? ' ?' : ''}
           </span>
         )))}
     </div>
@@ -855,6 +873,11 @@ const CSS = `
 .rfpd-rtitle{font-size:15px;font-weight:650;letter-spacing:-.01em;}
 .rfpd-rmeta{font-size:12.5px;color:${T.muted};}
 .rfpd-sort{margin-left:auto;display:flex;gap:3px;}
+.rfpd-pager{display:flex;align-items:center;flex-wrap:wrap;gap:12px 20px;padding:12px 16px;
+  border-top:1px solid ${T.border};font-size:13px;color:${T.muted};}
+.rfpd-pager label{display:flex;align-items:center;gap:8px;margin-left:auto;}
+.rfpd-pager select{width:auto;}
+.rfpd-pager-nav{display:flex;align-items:center;gap:8px;}
 .rfpd-sortbtn{border:0;background:transparent;padding:4px 9px;border-radius:999px;font-family:inherit;
   font-size:11.5px;font-weight:600;color:${T.muted};cursor:pointer;transition:.12s;}
 .rfpd-sortbtn:hover{color:${T.text};}
@@ -947,7 +970,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
     () => orderedKeywords.filter((k) => k.starred).map((k) => k.text),
     [orderedKeywords]
   );
-  // unstarred pills: never searched, only tag the leads whose text mentions them
+  // unstarred pills: searched after the starred ones; also tag the leads that mention them
   const optionalKeywords = useMemo(
     () => orderedKeywords.filter((k) => !k.starred).map((k) => k.text),
     [orderedKeywords]
@@ -1003,6 +1026,9 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   const [liReport, setLiReport] = useState(null);
   const liStallWatch = useRef(makeStallWatch());
   const [sortBy, setSortBy] = useState('match'); // match | due
+  const [pageSize, setPageSize] = useState(100); // table rows per page
+  const [page, setPage] = useState(1);
+  const tableRef = useRef(null);
   const [fSources, setFSources] = useState([]);
   const [fKinds, setFKinds] = useState([]);
   const [fKeywords, setFKeywords] = useState([]);
@@ -1034,7 +1060,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   const fetchRequests = useCallback((params = {}) => {
     rowsQueryRef.current = params;
     taggedAlsoRef.current = alsoKeyOf(alsoRef.current);
-    return getD365Requests({ ...params, also: alsoRef.current });
+    return getD365Requests({ ...params, also: uniq([...(params.also || []), ...alsoRef.current]) });
   }, []);
 
   /** A finished run's rows replace the table's view: from the landing list (no scope)
@@ -1147,7 +1173,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
         // the leads this search found on those sites (server-side: rows tagged with the
         // keywords whose site search returned them), not a text filter over saved leads
         const found = r.keywords.length ? { keywords: r.keywords, sources: r.sources } : null;
-        const rows = await fetchRequests(found || {});
+        const rows = await fetchRequests(found ? { ...found, also: r.optional_keywords || [] } : {});
         if (cancelled) return;
         if (found) adoptScope(found, liRunningRef.current, setLiRows);
         setD365Rows(rows);
@@ -1278,7 +1304,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   const liElapsed = liRun?.startedAt ? Math.max(0, now - liRun.startedAt) : 0;
 
   /* ---- keyword helpers ---- */
-  // Typed keywords are added unstarred; the user stars the ones to require. Each one
+  // Typed keywords are added unstarred; the user stars the main ones. Each one
   // morphs out of the input from the spot where its text was typed.
   const addKeywords = (raw) => {
     const src = String(raw);
@@ -1336,9 +1362,9 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
     if (capped) {
       setKwNote({ text: `You can add up to ${MAX_KEYWORDS} keywords per search.`, warn: true });
     } else if (dupes && !added) {
-      setKwNote({ text: 'That keyword is already in the list. Click its star to require it.' });
+      setKwNote({ text: 'That keyword is already in the list. Click its star to search it first.' });
     } else if (added && !next.some((k) => k.starred)) {
-      setKwNote({ text: 'Click the star on a keyword to mark it required. Every lead must mention a starred keyword.' });
+      setKwNote({ text: 'Click the star on your main keyword. Starred keywords are searched first.' });
     } else {
       setKwNote(null);
     }
@@ -1357,8 +1383,8 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
     setKeywords((prev) => prev.map((k) => (k.id === id ? { ...k, starred: !k.starred } : k)));
     setKwNote(
       kw.starred
-        ? { text: `“${kw.text}” is no longer required and won't be searched.` }
-        : { text: `“${kw.text}” is required and will be searched.` }
+        ? { text: `“${kw.text}” is unstarred: it is searched after your starred keywords.` }
+        : { text: `“${kw.text}” is starred: it is searched first.` }
     );
   };
 
@@ -1466,14 +1492,14 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   const webPicked = selected.includes(WEB_ID);
   const pickedLocations = locations || [];
   const locationChoices = uniq([...(webSource?.locations || []), ...pickedLocations]);
-  // unstarred keywords: paired searches per source (server limits from GET /connections)
-  const allPairs = pairQueries(requiredKeywords, optionalKeywords);
-  const pairsFor = (src) => Math.min(allPairs.length, src?.max_pair_searches ?? 0);
-  const pairSite = d365Sources.map((id) => sourceById[id]).find((s) => s && !RUN_CHANNEL_IDS.includes(s.id));
-  const sitePairs = pairsFor(pairSite);
+  // unstarred keywords each source searches (server limits from GET /connections)
+  const unstarredFor = (src) => Math.min(optionalKeywords.length, src?.max_unstarred_searches ?? 0);
+  const rfpSite = d365Sources.map((id) => sourceById[id]).find((s) => s && !RUN_CHANNEL_IDS.includes(s.id));
+  const siteUnstarred = unstarredFor(rfpSite);
+  const samUnstarred = selected.includes(SAM_ID) ? unstarredFor(sourceById[SAM_ID]) : 0;
   const liQueries = linkedinQueries(requiredKeywords, optionalKeywords);
   const webPossible = (webSource?.phrasings || 0) * Math.max(pickedLocations.length, 1)
-    * (Math.max(requiredKeywords.length, 1) + pairsFor(webSource));
+    * (Math.max(requiredKeywords.length, 1) + unstarredFor(webSource));
   const webWillRun = Math.min(webPossible, webSource?.max_searches ?? webPossible);
   const toggleLocation = (loc) => setLocations((prev) => {
     const cur = prev || [];
@@ -1497,7 +1523,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   if (liBlocked) {
     footWarn = { text: 'LinkedIn is busy: another harvest is running', title: 'LinkedIn posts share the harvest browser with the Rule Engine and Source Runs. Wait for that harvest to finish, or unselect LinkedIn posts.' };
   } else if (needsStar) {
-    footWarn = { text: 'Star at least one keyword to search', title: 'Every lead must mention a starred (required) keyword. Unstarred keywords are searched paired with the starred ones.' };
+    footWarn = { text: 'Star at least one keyword to search', title: 'Starred keywords are searched first; at least one is needed. Unstarred keywords are searched after them.' };
   } else if (unsearchable > 0) {
     footWarn = { text: `${unsearchable} source${unsearchable > 1 ? 's have' : ' has'} no keyword search`, title: "These sources are bot-protected or single fixed pages, so they can't be searched by keyword." };
   }
@@ -1557,8 +1583,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
 
   const runSearch = async () => {
     if (!ready || busy) return;
-    // starred keywords: searched one by one, and a lead must mention one of them; unstarred:
-    // searched too, paired with a starred keyword, never required
+    // starred keywords are searched first, then the unstarred ones, one search each
     const kws = requiredKeywords;
     const optional = optionalKeywords;
 
@@ -1659,6 +1684,19 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
     });
   }, [filtered, sortBy]);
 
+  // one page of the filtered, sorted rows; a new filter, sort, search or page size starts at page 1
+  useEffect(() => {
+    setPage(1);
+  }, [fSources, fKinds, fKeywords, fAlso, fDue, fContact, sortBy, pageSize, scope]);
+  const totalPages = Math.max(1, Math.ceil(sorted.length / pageSize));
+  const currentPage = Math.min(page, totalPages);
+  const pageStart = (currentPage - 1) * pageSize;
+  const pageRows = sorted.slice(pageStart, pageStart + pageSize);
+  const goToPage = (n) => {
+    setPage(n);
+    if (tableRef.current) tableRef.current.scrollTop = 0; // the table scrolls inside its card
+  };
+
   const filterCount =
     fSources.length +
     fKinds.length +
@@ -1687,11 +1725,14 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
   const scanningName = run?.current;
   const runChannels = run?.sources?.length || 0;
   const report = lastRun?.report;
+  const samLimit = scope ? samLimitNotice(report?.sam) : null;
+  // nothing but SAM.gov was searched, so an empty table is the limit's doing, not "no results"
+  const samLimitOnly = Boolean(samLimit) && scope.sources.every((id) => id === SAM_ID);
 
   /* ── requests list (landing page) ─────────────────────────────────────── */
   const listPage = (() => {
     const allOpen = results.filter((r) => openRank(r) === 0).length;
-    const closingSoon = results.filter((r) => { const d = daysUntil(r.due); return d !== null && d >= 0 && d <= 7; }).length;
+    const closingSoon = results.filter((r) => openRank(r) === 0 && daysUntil(r.due) <= 7).length;
     const withContact = results.filter((r) => r.email || r.phone).length;
     const COLS = 8;
     return (
@@ -1791,6 +1832,12 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
               <button type="button" className="rfpd-fclear" onClick={loadAll}>Retry</button>
             </div>
           )}
+          {samLimit && (
+            <div className="rfpd-alert" role="alert">
+              <AlertCircle size={15} strokeWidth={2.2} />
+              <span><b>SAM.gov daily limit reached.</b> {samLimit}</span>
+            </div>
+          )}
           {scope && !busy && (
             <div className="rfpd-scope">
               <Search size={14} strokeWidth={2.4} />
@@ -1843,7 +1890,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                 </div>
               </div>
             )}
-            <div className="ha-table-scroll">
+            <div className="ha-table-scroll" ref={tableRef}>
               <table className="ha-table" style={{ minWidth: 1180 }}>
                 <thead className="ha-thead">
                   <tr>
@@ -1865,25 +1912,47 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                       <div style={{ margin: '10px 0 4px', fontWeight: 600, color: T.text, fontSize: 15 }}>
                         {filterCount
                           ? 'No requests match these filters'
-                          : scope ? 'The search found nothing' : 'No business requests yet'}
+                          : samLimitOnly ? 'SAM.gov daily limit reached'
+                            : scope ? 'The search found nothing' : 'No business requests yet'}
                       </div>
                       {filterCount
                         ? <button type="button" className="rfpd-fclear" onClick={clearFilters}>Clear filters</button>
                         : scope
                           ? <div style={{ fontSize: 13 }}>
-                              No results on these sites for these keywords (see the run details below).{' '}
+                              {samLimitOnly ? samLimit : 'No results on these sites for these keywords (see the run details below).'}{' '}
                               <button type="button" className="rfpd-fclear" onClick={showAll}>Show all saved leads</button>
                             </div>
                           : <div style={{ fontSize: 13 }}>Click Add to search RFP sources and LinkedIn posts by keyword.</div>}
                     </td></tr>
                   )}
-                  {sorted.map((row) => (
+                  {pageRows.map((row) => (
                     // No detail page yet: a row opens the notice / article it came from.
                     <RequestTr key={row.id} row={row} onOpen={onOpenRequest || openSource} />
                   ))}
                 </tbody>
               </table>
             </div>
+            {!loadingRows && sorted.length > 0 && (
+              <div className="rfpd-pager">
+                <span>
+                  Showing {pageStart + 1}–{pageStart + pageRows.length} of {sorted.length}
+                </span>
+                <label>
+                  Rows per page
+                  <select className="ha-input ha-select" value={pageSize}
+                    onChange={(e) => setPageSize(Number(e.target.value))}>
+                    {PAGE_SIZE_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                  </select>
+                </label>
+                <div className="rfpd-pager-nav">
+                  <button type="button" className="ha-btn ha-btn-secondary" disabled={currentPage <= 1}
+                    onClick={() => goToPage(currentPage - 1)}>Prev</button>
+                  <span>Page {currentPage} of {totalPages}</span>
+                  <button type="button" className="ha-btn ha-btn-secondary" disabled={currentPage >= totalPages}
+                    onClick={() => goToPage(currentPage + 1)}>Next</button>
+                </div>
+              </div>
+            )}
           </div>
           {!running && report && (
             <div style={{ fontSize: 12, color: T.muted }}>
@@ -1907,18 +1976,12 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                   Web search: {report.web.run} of {report.web.planned} search{report.web.planned === 1 ? '' : 'es'}
                   {report.web.skipped_by_cap > 0 ? ` (capped at ${report.web.cap})` : ''}
                   {report.web.locations?.length ? ` · ${report.web.locations.join(', ')}` : ' · no location'}
-                  {' '}· {report.web.unique} distinct result{report.web.unique === 1 ? '' : 's'}, kept for reading:{' '}
+                  {' '}· {report.web.unique} distinct result{report.web.unique === 1 ? '' : 's'}:{' '}
                   {WEB_LEAD_TYPES.map(([key, label]) => {
                     const n = report.web.kept?.[key] || 0;
                     return `${n} ${label}${n === 1 ? '' : 's'}`;
                   }).join(', ')}
                   {report.web.official_links ? `, ${report.web.official_links} official tender link${report.web.official_links === 1 ? '' : 's'}` : ''}
-                  {Object.keys(report.web.dropped || {}).length > 0 && (
-                    <> · left out: {Object.entries(report.web.dropped).map(([why, n]) => `${n} ${why}`).join(', ')}</>
-                  )}
-                  {report.web.new_seller_domains?.length > 0 && (
-                    <> · now skipped as sellers: {report.web.new_seller_domains.join(', ')}</>
-                  )}
                 </div>
               )}
               {report.sam && (
@@ -1927,11 +1990,9 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                   {' '}({report.sam.title_searches} title search{report.sam.title_searches === 1 ? '' : 'es'},
                   {' '}{report.sam.naics_pulls} NAICS pull{report.sam.naics_pulls === 1 ? '' : 's'},
                   {' '}{report.sam.descriptions_read} description{report.sam.descriptions_read === 1 ? '' : 's'} read)
-                  {' '}· {report.sam.notices_seen} notice{report.sam.notices_seen === 1 ? '' : 's'} seen,
-                  {' '}{report.sam.kept} mention the keyword
-                  {Object.keys(report.sam.dropped || {}).length > 0 && (
-                    <> · left out: {Object.entries(report.sam.dropped).map(([why, n]) => `${n} ${why}`).join(', ')}</>
-                  )}
+                  {' '}· {report.sam.notices_seen} notice{report.sam.notices_seen === 1 ? '' : 's'} listed,
+                  {' '}{report.sam.mention} mention a keyword
+                  {report.sam.not_returned > 0 && ` · ${report.sam.not_returned} more matched than SAM.gov returns in one call`}
                 </div>
               )}
               {report.searches?.some((s) => !RUN_CHANNEL_IDS.includes(s.channel)) && (
@@ -1941,11 +2002,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                     .map((s) => {
                       const site = `${sourceById[s.channel]?.name || s.channel} “${s.query || s.keyword}”`;
                       if (s.error) return `${site}: search failed`;
-                      // llm: the LLM picked the relevant ones out of what the site returned;
-                      // site: LLM off/unreachable, the site's own top results were taken as-is
-                      return s.checked_by === 'llm'
-                        ? `${site}: ${s.found} of ${s.candidates} judged relevant`
-                        : `${site}: ${s.found} found`;
+                      return `${site}: ${s.found} found`;
                     })
                     .join(' · ')}
                 </div>
@@ -1961,20 +2018,6 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                         {/^https?:/.test(f.url)
                           ? <a className="rfpd-clink" href={f.url} target="_blank" rel="noreferrer">{f.url}</a>
                           : <b>{f.url}</b>} — {f.error}
-                      </li>
-                    ))}
-                  </ul>
-                </details>
-              )}
-              {report.dropped?.length > 0 && (
-                <details style={{ marginTop: 4 }}>
-                  <summary style={{ cursor: 'pointer' }}>
-                    {report.dropped.length} page{report.dropped.length === 1 ? '' : 's'} read but not kept
-                  </summary>
-                  <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
-                    {report.dropped.map((d) => (
-                      <li key={`${d.url}|${d.reason}`}>
-                        <a className="rfpd-clink" href={d.url} target="_blank" rel="noreferrer">{d.url}</a> — {d.reason}
                       </li>
                     ))}
                   </ul>
@@ -2018,8 +2061,8 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
             <div className="rfpd-label">
               <Hash size={14} strokeWidth={2.2} />
               Keywords <span className="rfpd-req">*</span>
-              <span className="rfpd-count" title="Required (starred) keywords · keywords added">
-                {requiredKeywords.length} required · {keywords.length}/{MAX_KEYWORDS}
+              <span className="rfpd-count" title="Starred keywords · keywords added">
+                {requiredKeywords.length} starred · {keywords.length}/{MAX_KEYWORDS}
               </span>
             </div>
             <p className="rfpd-hint">
@@ -2064,9 +2107,9 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
 
             <div className="rfpd-pillhead">
               <Star size={11} fill="currentColor" strokeWidth={0} />
-              <span>Starred: every lead must mention one</span>
+              <span>Starred: searched first</span>
               <span className="rfpd-pillhead-dot" />
-              <span>Unstarred: also searched, paired with a starred one</span>
+              <span>Unstarred: searched after them, within each source&apos;s limit</span>
             </div>
             <div className="rfpd-pillrail">
               <div className={`rfpd-pills${needsStar ? ' needs-star' : ''}`} ref={pillListRef} role="list" aria-label="Keywords">
@@ -2081,10 +2124,10 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                       type="button"
                       className="rfpd-pill-star"
                       aria-pressed={kw.starred}
-                      aria-label={kw.starred ? `Stop requiring ${kw.text}` : `Require ${kw.text}`}
+                      aria-label={kw.starred ? `Unstar ${kw.text}` : `Star ${kw.text}`}
                       title={kw.starred
-                        ? 'Required: every lead must mention a starred keyword · click to make it optional'
-                        : 'Optional: searched paired with your starred keywords · click to require it'}
+                        ? 'Starred: searched first · click to unstar'
+                        : 'Searched after the starred keywords · click to search it first'}
                       onClick={() => toggleStar(kw.id)}
                     >
                       <Star size={13} strokeWidth={2} fill={kw.starred ? 'currentColor' : 'none'} />
@@ -2109,15 +2152,15 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
             </div>
             {requiredKeywords.length > 0 && optionalKeywords.length > 0 && (
               <div className="rfpd-kwplan">
-                {pairSite && (
-                  <>Each RFP site runs <b>{requiredKeywords.length}</b> starred + <b>{sitePairs}</b> paired
-                    {' '}search{requiredKeywords.length + sitePairs === 1 ? '' : 'es'}
-                    {allPairs.length > sitePairs ? ` (${allPairs.length - sitePairs} more pairs left out)` : ''}
-                    {allPairs[0] ? <>, e.g. “{allPairs[0]}”</> : null}. </>
+                Each keyword is searched on its own.{' '}
+                {rfpSite && (
+                  <>Each RFP site runs <b>{requiredKeywords.length}</b> starred + <b>{siteUnstarred}</b> unstarred
+                    {' '}searches
+                    {optionalKeywords.length > siteUnstarred ? ` (${optionalKeywords.length - siteUnstarred} more left out)` : ''}. </>
                 )}
-                {selected.includes('sam-gov') && 'SAM.gov makes no extra calls. '}
+                {samUnstarred > 0 && `SAM.gov: up to ${samUnstarred} extra call${samUnstarred === 1 ? '' : 's'} from your daily limit. `}
                 {liPicked && `LinkedIn: ${liQueries.length} quer${liQueries.length === 1 ? 'y' : 'ies'}. `}
-                A lead is saved only if it mentions a starred keyword.
+                Everything the RFP sites and web search return is listed.
               </div>
             )}
           </section>
@@ -2277,7 +2320,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
               <div className={`rfpd-limode${liBlocked ? ' is-warn' : ''}`}>
                 <span style={{ flex: '1 1 260px' }}>
                   <b>LinkedIn posts</b> runs the LinkedIn Feed harvest (as in Source Runs) for each
-                  required keyword on the connected LinkedIn account. It takes several minutes and
+                  keyword on the connected LinkedIn account. It takes several minutes and
                   no other harvest can run alongside it.
                   {liBlocked && ' Another harvest is running right now.'}
                 </span>
@@ -2299,7 +2342,7 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
               </div>
               <p className="rfpd-hint">
                 Web search adds each picked location to its searches (e.g. “invitation to tender
-                Dynamics 365 United Arab Emirates”). Pick none to search without a location.
+                catering United Arab Emirates”). Pick none to search without a location.
               </p>
               <div className="rfpd-locs" role="group" aria-label="Web search locations">
                 {locationChoices.map((loc) => {
@@ -2332,8 +2375,8 @@ export default function RFPDiscovery({ onSearch, onOpenRequest }) {
                 {webPossible > webWillRun
                   ? ` of ${webPossible} possible (capped at ${webSource.max_searches} per run; the least important phrasings are left out)`
                   : ''}
-                {' '}· tender, buyer-request and news phrasings for each required keyword
-                {pairsFor(webSource) > 0 ? ', then for each unstarred pair (cut first when capped)' : ''}.
+                {' '}· tender, buyer-request and news phrasings for each starred keyword
+                {unstarredFor(webSource) > 0 ? ', then for each unstarred keyword (cut first when capped)' : ''}.
               </div>
             </section>
           )}

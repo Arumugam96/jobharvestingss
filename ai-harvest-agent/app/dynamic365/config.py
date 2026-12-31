@@ -1,4 +1,4 @@
-"""Settings for the Dynamics 365 lead radar (RFP Discovery page).
+"""Settings for RFP Discovery (any subject; the package name is historical).
 
 Part of the main API process. Every variable is prefixed `D365_` and read from the same
 ai-harvest-agent/.env. The database is the main app's (PostgreSQL); the optional LLM step
@@ -34,10 +34,6 @@ class Settings(BaseSettings):
     source_timeout_s: int = 420
     # Days ahead of a contract end/renewal date that we treat as "in window"
     renewal_window_days: int = 365
-    # RFP Discovery lists only live, biddable tenders. Find a Tender notice codes that count as
-    # live (UK4 = Tender notice); every other code (UK1-3 planning, UK5+ award/contract/
-    # termination) is hidden. Env: D365_LIVE_FTS_NOTICE_CODES='["UK4"]'
-    live_fts_notice_codes: list[str] = ["UK4"]
     # Keyword search (RFP Discovery "Run search"): at most this many results are read per
     # keyword per site, and tender searches only look at notices published this recently.
     search_max_results: int = 10
@@ -53,9 +49,6 @@ class Settings(BaseSettings):
     # SAM_API_KEY (or D365_SAM_API_KEY). SAM.gov takes it as a query parameter, so sam.py redacts
     # it from every log line and error message.
     sam_api_key: str = Field(default="", validation_alias=AliasChoices("SAM_API_KEY"))
-    # Web buyer requests and news older than this (by the date on the page) are dropped; web
-    # tenders are kept only while their closing date is still ahead.
-    web_lead_max_age_days: int = 90
 
 @lru_cache
 def get_settings() -> Settings:

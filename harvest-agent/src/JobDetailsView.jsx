@@ -13,6 +13,7 @@ import { GLASS, GLASS_BTN, PAGE_BG, GLASS_FALLBACK } from "./theme";
 import { copyText } from "./lib/clipboard";
 import { useNavigate } from "react-router-dom";
 import { linkProps } from "./lib/openLink";
+import { whatsAppHref } from "./lib/phoneMask";
 import LogCallShield from "./components/LogCallShield";
 import {
   ArrowLeft,
@@ -1127,7 +1128,7 @@ function JobDetailsView({ job = {}, onBack = () => {}, onEdit }) {
                 glyph={WhatsAppIcon}
                 variant="wa"
                 title="WhatsApp"
-                href={!locked && job.posterContact?.mobile ? `https://wa.me/${job.posterContact.mobile.replace(/\D/g, "")}` : null}
+                href={!locked ? whatsAppHref(job.posterContact?.mobile) : null}
               />
               <ContactAction
                 glyph={Mail}
@@ -1207,7 +1208,7 @@ function JobDetailsView({ job = {}, onBack = () => {}, onEdit }) {
                   glyph={WhatsAppIcon}
                   variant="wa"
                   title="WhatsApp"
-                  href={!locked && cc.phone ? `https://wa.me/${cc.phone.replace(/\D/g, "")}` : null}
+                  href={!locked ? whatsAppHref(cc.phone) : null}
                 />
                 <ContactAction
                   glyph={Mail}

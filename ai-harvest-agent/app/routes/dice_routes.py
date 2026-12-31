@@ -14,14 +14,16 @@ from datetime import datetime, timezone
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
 
 from app.agents.dice_agent import DiceAgent
 from app.scrapers.dice_scraper import DiceScrapedJob
+from app.core.dependencies import get_current_user
 from app.core.proactor import needs_proactor, run_in_proactor
 from app.services import run_guard
 
+from app.models.auth import AuthenticatedUser
 from app.models.harvest_run import HarvestRunORM, ScrapedJobORM
 from app.models.response_models import DiceJob, DiceRunResponse
 from app.services.config_service import ConfigService
@@ -34,6 +36,7 @@ from app.services.harvest_run_service import (
     resolve_read,
     run_to_result_summary,
 )
+from app.services.phone_mask_service import mask_blocked_phones
 from app.services.dice_storage_service import DiceStorageService
 
 logger = structlog.get_logger(__name__)
@@ -266,7 +269,10 @@ async def list_dice_results() -> Any:
 
 
 @router.get("/dice-results/{run_id}", status_code=status.HTTP_200_OK)
-async def get_dice_result(run_id: str) -> Any:
+async def get_dice_result(
+    run_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> Any:
     """Return the full JSON payload for a single saved Dice run."""
     mode = data_source_mode()
     run, source = await resolve_read(
@@ -280,7 +286,7 @@ async def get_dice_result(run_id: str) -> Any:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"No Dice result found for run_id '{run_id}'",
             )
-        return _run_to_dice_payload(run)
+        return await mask_blocked_phones(_run_to_dice_payload(run), current_user)
 
     data = run
     if data is None:
@@ -288,4 +294,4 @@ async def get_dice_result(run_id: str) -> Any:
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"No Dice result found for run_id '{run_id}'",
         )
-    return data
+    return await mask_blocked_phones(data, current_user)

@@ -2,9 +2,8 @@
 
 RFP Discovery's "Run search" sends keywords + channels. For each (channel, keyword) the
 channel's searcher queries the site's own search with the keyword as typed and returns the
-results as Candidates (URL + the title/snippet the site shows). The LLM then picks the ones
-that are actually about the keyword (pick_relevant -> llm.judge_relevance); the picked pages
-become SourceSpecs and go through the channel's extractor.
+results as Candidates (URL + the title/snippet the site shows). Its top results, in the site's own
+order, become SourceSpecs and go through the channel's extractor; nothing is filtered out.
 
 The search URLs live in sources.yaml (`searches`, keyed by channel id):
 
@@ -12,11 +11,6 @@ The search URLs live in sources.yaml (`searches`, keyed by channel id):
   Find a Tender       the site's search form, in a real browser (the search needs JavaScript)
   Economic Times      /topic/<keyword> (ET's search)
   Dynamics Community  /search/?q=<keyword>, in a real browser (client-side results)
-
-Why the LLM step: the sites match loosely ('dynamic 365' also returns 'Dynamic Market'
-notices), and only something that understands the keyword can tell 'Microsoft Dynamics 365'
-from a notice that merely shares a word. When the LLM is disabled or fails, nothing is
-filtered: the site's own top results are read, in the site's order.
 
 A channel needs both a searcher here and a URL in sources.yaml to be searchable; the others
 (UAE listing behind Cloudflare, single news/competitor pages) are not offered in the UI.
@@ -36,7 +30,6 @@ import yaml
 from bs4 import BeautifulSoup
 
 from app.dynamic365 import keywords as kwm
-from app.dynamic365 import llm
 from app.dynamic365.config import get_settings
 from app.dynamic365.extractors.base import ExtractContext
 
@@ -60,45 +53,34 @@ def load_searches(path: Path | None = None) -> dict[str, dict[str, Any]]:
 
 
 @dataclass(frozen=True)
-class PairConfig:
-    max_pair_searches: int = 6  # paired / unstarred searches per site per run
+class UnstarredConfig:
+    max_searches: int = 6  # unstarred keywords searched per site per run
     max_tags: int = 3  # keyword tags shown per lead in the table
 
 
-def load_pair_config(path: Path | None = None) -> PairConfig:
-    """sources.yaml `keyword_pairs` (how unstarred keywords are searched and tagged)."""
+def load_unstarred_config(path: Path | None = None) -> UnstarredConfig:
+    """sources.yaml `unstarred_keywords` (how unstarred keywords are searched and tagged)."""
     path = path or get_settings().sources_file
-    data = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("keyword_pairs") or {}
-    return PairConfig(
-        max_pair_searches=max(int(data.get("max_pair_searches", 6)), 0),
+    data = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("unstarred_keywords") or {}
+    return UnstarredConfig(
+        max_searches=max(int(data.get("max_searches", 6)), 0),
         max_tags=max(int(data.get("max_tags", 3)), 1),
     )
 
 
 @dataclass(frozen=True)
 class SiteQuery:
-    """One search on a site: a starred keyword alone, a starred + unstarred pair, or (for sites
-    with one page per subject) an unstarred keyword alone."""
+    """One search on a site: one keyword, starred or not, always on its own."""
 
-    query: str  # what is typed into the site's search
-    keyword: str  # the starred keyword it is for; an unstarred-alone search: the unstarred one
-    optional: str | None = None  # the unstarred keyword, when there is one
-
-    @property
-    def label(self) -> str:
-        return f"{self.keyword} + {self.optional}" if self.optional and self.keyword != self.optional else self.keyword
+    keyword: str  # typed into the site's search, as the user typed it
+    starred: bool = True
 
 
-def site_queries(starred: list[str], optional: list[str], cs: "ChannelSearch", max_pairs: int) -> list[SiteQuery]:
-    """The searches one site runs: every starred keyword as typed (as before), then up to
-    `max_pairs` searches for the unstarred keywords: paired with a starred keyword, or alone on
-    a site that keys its pages by subject (`cs.pairs` False: Economic Times topic pages)."""
-    out = [SiteQuery(k, k) for k in starred]
-    if cs.pairs:
-        out += [SiteQuery(p.query, p.starred, p.optional) for p in kwm.pairs(starred, optional, max_pairs)]
-    else:
-        out += [SiteQuery(o, o, o) for o in kwm.optional_terms(starred, optional)[: max(max_pairs, 0)]]
-    return out
+def site_queries(starred: list[str], optional: list[str], max_unstarred: int) -> list[SiteQuery]:
+    """The searches one site runs: every starred keyword, then up to `max_unstarred` unstarred
+    ones (spellings of a keyword already searched are left out)."""
+    extra = kwm.optional_terms(starred, optional)[: max(max_unstarred, 0)]
+    return [*(SiteQuery(k) for k in starred), *(SiteQuery(o, starred=False) for o in extra)]
 
 
 def search_url(channel_id: str) -> str:
@@ -121,7 +103,7 @@ def endpoint(channel_id: str, name: str) -> str:
 @dataclass(frozen=True)
 class Candidate:
     url: str
-    text: str = ""  # what the site shows for the result (title, buyer, snippet) — what the LLM judges
+    text: str = ""  # what the site shows for the result (title, buyer, snippet)
 
 
 # searcher(keyword, ctx, max_candidates) -> candidates in the site's own order
@@ -134,28 +116,6 @@ class ChannelSearch:
     campaign: str
     country: str | None
     search: Searcher
-    # False: the search returns a listing page whose items the extractor judges itself
-    # (Economic Times topic page -> news_et asks the LLM per article).
-    llm_judged: bool = True
-    # False: the site has one page per subject (ET /topic/<slug>), so a two-keyword query finds
-    # nothing; unstarred keywords are searched alone there instead of paired.
-    pairs: bool = True
-
-
-def candidate_pool(limit: int) -> int:
-    """How many site results to show the LLM so that, after it drops the off-topic ones,
-    up to `limit` relevant pages are usually left."""
-    return min(50, limit * 3)
-
-
-async def pick_relevant(keyword: str, candidates: list[Candidate], limit: int) -> tuple[list[Candidate], bool]:
-    """The candidates the LLM judges to be about `keyword` (site order kept), capped at `limit`.
-    Returns (picked, judged); judged=False means the LLM was off or failed and the site's top
-    `limit` results were taken unfiltered."""
-    keep = await llm.judge_relevance(keyword, [c.text or c.url for c in candidates])
-    if keep is None:
-        return candidates[:limit], False
-    return [candidates[i] for i in keep][:limit], True
 
 
 def _since() -> date:
@@ -300,7 +260,7 @@ async def search_economic_times(keyword: str, ctx: ExtractContext, limit: int) -
     slug = et_slug(keyword)
     if not slug:
         return []
-    # One listing page; news_et asks the LLM which of its articles are about the keyword.
+    # One listing page; news_et saves every article on it.
     return [Candidate(url=search_url("economic-times").format(slug=slug))]
 
 
@@ -310,9 +270,7 @@ async def search_economic_times(keyword: str, ctx: ExtractContext, limit: int) -
 CHANNEL_SEARCH: dict[str, ChannelSearch] = {
     "contracts-finder": ChannelSearch("uk_tender_cf", "uk_renewal", "UK", search_contracts_finder),
     "find-a-tender": ChannelSearch("uk_tender_fts", "uk_renewal", "UK", search_find_a_tender),
-    "economic-times": ChannelSearch(
-        "et_news", "market_insights", "IN", search_economic_times, llm_judged=False, pairs=False
-    ),
+    "economic-times": ChannelSearch("et_news", "market_insights", "IN", search_economic_times),
     "dynamics-community": ChannelSearch("forum_post", "intent", None, search_dynamics_community),
 }
 

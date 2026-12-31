@@ -37,6 +37,7 @@ from app.models.auth import AuthenticatedUser
 from app.models.harvest_run import ScrapedJobORM
 from app.services.company_classification_service import override_view, upsert_manual_override
 from app.services.harvest_run_service import HarvestRunService, scraped_job_view
+from app.services.phone_mask_service import mask_blocked_phones
 from app.services.job_assignment_service import ensure_job_access
 
 logger = structlog.get_logger(__name__)
@@ -202,7 +203,7 @@ async def edit_job(
             )
 
     await db.flush()
-    view = scraped_job_view(job)
+    view = await mask_blocked_phones(scraped_job_view(job), current_user, db)
     override_out = override_view(override) if override is not None else None
     await db.commit()
     logger.info(

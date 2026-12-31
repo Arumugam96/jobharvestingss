@@ -35,51 +35,42 @@ searches:
 
   sam-gov:
     url: https://api.sam.gov/opportunities/v2/search
-    method: SAM.gov API - keyword in open notice titles, plus open IT notices whose descriptions are checked
+    method: SAM.gov API - keyword in open notice titles, plus every recent open notice in the NAICS codes below
     endpoints:
       description_api: https://api.sam.gov/prod/opportunities/v1/noticedesc
       notice_page: https://sam.gov/opp/{id}/view
 
   web-search:
     url: https://api.langsearch.com/v1/web-search
-    method: LangSearch open-web search with the phrasings below; buyer/seller check before any page is read
+    method: LangSearch open-web search with the phrasings below; every result is saved and labelled
 
-# Unstarred keywords (app/dynamic365/keywords.py pairs). Starred keywords are searched one by one,
-# as always. Each unstarred keyword is also searched PAIRED with a starred one
-# ("Dynamics 365 Business Central"), after the starred searches. A lead is still saved only
-# when it mentions a starred keyword.
-#   Contracts Finder, Find a Tender   up to max_pair_searches paired searches per site per run
-#   Economic Times                    each unstarred keyword alone (one topic page per subject),
-#                                     up to max_pair_searches per run
-#   Web search                        pairs use what is left of web_search.max_searches_per_run
-#   SAM.gov                           no extra calls: unstarred keywords only decide which
-#                                     notices get their description read first
-#   LinkedIn posts                    starred keywords + pairs, at most 4 queries
-#                                     (harvest-agent/src/pages/RFPDiscovery.jsx LI_MAX_QUERIES)
+# Every keyword is searched on its own, never combined with another one: first the starred
+# keywords, then the unstarred ones. Everything a search returns is saved. max_searches = unstarred keywords searched per site per run:
+#   Contracts Finder, Find a Tender, Economic Times   one search each
+#   Web search      each phrasing, using what is left of web_search.max_searches_per_run
+#   SAM.gov         one title search each, inside sam_gov.max_calls_per_run
+#   LinkedIn posts  own limit of 4 queries in all, starred first
+#                   (harvest-agent/src/pages/RFPDiscovery.jsx LI_MAX_QUERIES)
 # Table tags: at most max_tags per lead, starred first; an unstarred keyword is tagged only when
 # its search found the lead, it is in the title, or the text mentions it at least twice.
-keyword_pairs:
-  max_pair_searches: 6
+unstarred_keywords:
+  max_searches: 6
   max_tags: 3
 
 # SAM.gov, US federal opportunities (app/dynamic365/sam.py). EVERY API call counts against the
 # key's daily limit (as low as 10/day for an account without a SAM.gov role, 1,000 with one), so
 # a run never makes more than max_calls_per_run calls. Per run, in this order:
 #   1. one title search per starred keyword (open notices, posted in the last year)
-#   2. one pull per NAICS code below (open notices posted in the last posted_days)
-#   3. with the calls left: the description of each pulled notice whose title looks like
-#      ERP / CRM / Microsoft work (title_hints), checked for the keyword
-# A notice is kept only when its title or description mentions a starred keyword and it is
-# still open for responses. Notices left unchecked are reported, never saved unchecked.
+#   2. one pull per NAICS code below (open notices posted in the last posted_days). SAM.gov has no
+#      full-text search, so all of these are listed, whatever the keyword. Set the codes to your
+#      line of business, or to [] to list title matches only.
+#   3. one title search per unstarred keyword (at most unstarred_keywords.max_searches)
+#   4. with the calls left: the description of each notice whose title mentions a keyword
+# Every notice found is saved; the table marks those that do not mention the keyword.
 sam_gov:
-  max_calls_per_run: 10
+  max_calls_per_run: 20
   posted_days: 30
   naics: ["541511", "541512", "541519"]  # custom programming, systems design, other IT services
-  notice_types: [Solicitation, Combined Synopsis/Solicitation, Presolicitation, Sources Sought]
-  # strongest first: when calls run short, the best-looking notices get their description read
-  title_hints: [Dynamics, Microsoft, Power Platform, Power Apps, Dataverse, ERP, CRM,
-                enterprise resource, customer relationship, financial management system,
-                financial system, accounting system, business application, case management system]
 
 # Web search (app/dynamic365/web.py). Every starred keyword is searched with each phrasing, once
 # per location picked in the UI (or once without a location). Searches are planned in this
@@ -93,29 +84,13 @@ web_search:
   phrasings:
     tender:
       - "invitation to tender {kw} {loc}"
-      - "request for proposal {kw} implementation {loc}"
+      - "request for proposal {kw} {loc}"
     buyer_request:
       - "looking for {kw} partner {loc}"
       - "recommend {kw} consultant {loc}"
     buying_news:
-      - "selects Microsoft {kw} {loc}"
+      - "selects {kw} {loc}"
   # offered as chips in the UI; any other location can be typed in
   locations: [United Arab Emirates, United Kingdom, United States, India]
   # picked when the form opens, and used when a run request sends no `locations` at all
   default_locations: [United Arab Emirates]
-  # never leads: encyclopaedias, video, Microsoft's own product/docs pages, login-walled sites
-  skip_domains:
-    - wikipedia.org
-    - youtube.com
-    - microsoft.com
-    - learn.microsoft.com
-    - techcommunity.microsoft.com
-    - appsource.microsoft.com
-    - linkedin.com
-    - facebook.com
-    - x.com
-    - twitter.com
-    - instagram.com
-    - web.archive.org
-    - glassdoor.com
-    - indeed.com
